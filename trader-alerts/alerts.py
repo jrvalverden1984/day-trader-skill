@@ -32,6 +32,10 @@ quiet until you reset it, unless the rule has "rearm": true (it re-arms when
 the price crosses back). A pct_move alert rings at most once per day.
 
 Quotes (free, delayed, unofficial; for alerts only, never for timing an order):
+  --source auto|alpaca|yahoo|stooq (default: config "data" source, else auto).
+  auto uses Alpaca (via ../trader-data) when ALPACA_API_KEY and ALPACA_SECRET_KEY
+  are set and falls back to Yahoo with a stderr note; a STALE Alpaca quote is an
+  error, never an alert. alpaca never falls back.
   yahoo   https://query2.finance.yahoo.com/v8/finance/chart/TSLA (falls back to
           query1 on a 429 or a 5xx; one retry with a pause on a 429; one
           request per ticker, half a second apart; the default)
@@ -98,6 +102,36 @@ EARLY = datetime.time(13, 0)
 
 class AlertError(Exception):
     pass
+
+
+def _marketdata():
+    """The shared trader-data module (Alpaca next to Yahoo), or None when its folder is not beside this one."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in (os.path.join("..", "trader-data"), "trader-data"):
+        path = os.path.join(here, rel, "marketdata.py")
+        if os.path.exists(path):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("trader_marketdata", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+def make_data(source, config_path="trader/config.json"):
+    """{'md': module, 'st': settings} for --source and trader/config.json, or None (Yahoo only, as before).
+    Stooq is not a trader-data source: it never needs the module."""
+    if source == "stooq":
+        return None
+    md = _marketdata()
+    if md is None:
+        if source == "alpaca":
+            raise AlertError("--source alpaca needs the trader-data folder next to trader-alerts")
+        return None
+    try:
+        return {"md": md, "st": md.settings(source, config_path)}
+    except md.DataError as e:
+        raise AlertError(str(e))
 
 
 # ---------------------------------------------------------------- time
@@ -238,12 +272,25 @@ def parse_yahoo(text, sym):
     t = m.get("regularMarketTime")
     when = (datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if t else "")
+    src = m.get("source") or "yahoo"
+    if m.get("dataStatus") == "STALE":
+        raise AlertError("%s data for %s is STALE (%s): not alerting on it" % (
+            src.capitalize(), sym, "; ".join(m.get("dataReasons") or ["old bars"])))
     q = (res[0].get("indicators", {}).get("quote") or [{}])[0]
     opens = [x for x in (q.get("open") or []) if x is not None]
-    return {"symbol": sym.upper(), "price": float(price), "open": opens[0] if opens else None,
-            "high": m.get("regularMarketDayHigh"), "low": m.get("regularMarketDayLow"),
-            "prev_close": m.get("previousClose") or m.get("chartPreviousClose"), "time": when,
-            "currency": m.get("currency"), "source": "yahoo"}
+    high, low = m.get("regularMarketDayHigh"), m.get("regularMarketDayLow")
+    if src != "yahoo":   # an Alpaca chart has no day high or low in its meta: take them from the bars
+        highs = [x for x in (q.get("high") or []) if x is not None]
+        lows = [x for x in (q.get("low") or []) if x is not None]
+        high = high if high is not None else (max(highs) if highs else None)
+        low = low if low is not None else (min(lows) if lows else None)
+    out = {"symbol": sym.upper(), "price": float(price), "open": opens[0] if opens else None,
+           "high": high, "low": low,
+           "prev_close": m.get("previousClose") or m.get("chartPreviousClose"), "time": when,
+           "currency": m.get("currency"), "source": src}
+    if m.get("feed"):
+        out["feed"] = m["feed"]
+    return out
 
 
 _urlopen = urllib.request.urlopen   # tests swap these two
@@ -310,19 +357,49 @@ def _offline_text(folder, source, sym):
     raise AlertError("no offline quote file %s" % base)
 
 
-def get_quotes(symbols, source="yahoo", offline=None, pause=PAUSE):
-    """{SYM: quote} and [errors]. One request per ticker, with a pause between."""
+def _clock(now_utc):
+    """A naive UTC datetime (from --now) -> epoch seconds, or None for the real clock."""
+    if now_utc is None:
+        return None
+    return int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+
+
+def get_quotes(symbols, source="yahoo", offline=None, pause=PAUSE, data=None, now=None):
+    """{SYM: quote} and [errors]. One request per ticker, with a pause between.
+    source: yahoo, stooq, or (with `data` from make_data) auto and alpaca. `now` is an epoch, for the
+    staleness check on Alpaca bars. A STALE Alpaca quote is an error, never a quote to alert on."""
+    mode = data["st"]["source"] if data else (source or "yahoo")
+    if mode == "alpaca" and not data:
+        return {}, ["--source alpaca needs the trader-data folder next to trader-alerts"]
     quotes, errors = {}, []
     for i, sym in enumerate(symbols):
         sym = sym.upper()
         try:
             if offline:
-                text = _offline_text(offline, source, sym)
+                kind = "yahoo" if mode == "auto" else mode
+                text = _offline_text(offline, kind, sym)
+                if kind == "alpaca":
+                    try:
+                        text = data["md"].normalize_text(text, sym, "5m")
+                    except data["md"].DataError as e:
+                        raise AlertError(str(e))
             else:
                 if i and pause:
                     _sleep(pause)
-                text = fetch(stooq_url(sym)) if source == "stooq" else fetch_yahoo(sym)
-            quotes[sym] = parse_stooq(text, sym) if source == "stooq" else parse_yahoo(text, sym)
+                if mode == "stooq":
+                    text = fetch(stooq_url(sym))
+                elif mode == "yahoo" or not data:
+                    text = fetch_yahoo(sym)
+                else:
+                    md = data["md"]
+                    try:
+                        text, _used, note = md.fetch_chart_text(sym, "5m", "1d", data["st"],
+                                                                lambda s=sym: fetch_yahoo(s), now, True)
+                    except md.DataError as e:
+                        raise AlertError(str(e))
+                    if note and note.startswith("Alpaca failed"):
+                        print("alerts.py: " + note, file=sys.stderr)
+            quotes[sym] = parse_stooq(text, sym) if mode == "stooq" else parse_yahoo(text, sym)
         except AlertError as e:
             errors.append(str(e))
     return quotes, errors
@@ -564,9 +641,11 @@ def cmd_quote(a):
     if not syms:
         raise AlertError("which tickers? alerts.py quote TSLA KO, or --holdings")
     now = parse_now(a.now)
-    quotes, errors = get_quotes(syms, a.source, a.offline)
+    data = make_data(a.source, a.config)
+    label = data["st"]["source"] if data else (a.source or "yahoo")
+    quotes, errors = get_quotes(syms, a.source, a.offline, data=data, now=_clock(now) if a.now else None)
     if a.write and quotes:
-        write_prices(a.write, quotes, now, a.source)
+        write_prices(a.write, quotes, now, label)
     if a.json:
         print(json.dumps({"quotes": quotes, "errors": errors}, indent=2))
     else:
@@ -594,13 +673,16 @@ def cmd_check(a):
     status = market_status(now)
     watched = [r for r in rules if active(r, status["date"])]
     syms = _dedupe([str(r.get("symbol", "")).upper() for r in watched if r.get("type") not in NO_QUOTE])
-    quotes, errors = (get_quotes(syms, a.source, a.offline) if syms else ({}, []))
+    data = make_data(a.source, a.config)
+    label = data["st"]["source"] if data else (a.source or "yahoo")
+    quotes, errors = (get_quotes(syms, a.source, a.offline, data=data, now=_clock(now) if a.now else None)
+                      if syms else ({}, []))
     state = _read(a.state, {})
     rings, state = evaluate(rules, quotes, status, state, now)
     if not a.no_write:
         _write(a.state, state)
         if quotes:
-            write_prices(a.prices_out, quotes, now, a.source)
+            write_prices(a.prices_out, quotes, now, label)
     if a.json:
         print(json.dumps({"market": status, "rings": rings, "errors": errors,
                           "quotes": {s: q["price"] for s, q in quotes.items()}}, indent=2))
@@ -720,7 +802,9 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
 
     def net(p):
-        p.add_argument("--source", default="yahoo", choices=["yahoo", "stooq"])
+        p.add_argument("--source", default=None, choices=["auto", "alpaca", "yahoo", "stooq"],
+                       help="where quotes come from (default: config data.source, else auto)")
+        p.add_argument("--config", default="trader/config.json", help="the data block lives here")
         p.add_argument("--offline", metavar="DIR", help="read <source>-<TICKER>.json|csv files, no network")
         p.add_argument("--now", help="pretend it is this time (no offset = New York time)")
         p.add_argument("--json", action="store_true")

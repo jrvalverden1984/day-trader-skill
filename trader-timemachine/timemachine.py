@@ -108,6 +108,33 @@ class TMError(Exception):
     pass
 
 
+def _marketdata():
+    """The shared trader-data module (Alpaca next to Yahoo), or None when its folder is not beside this one."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in (os.path.join("..", "trader-data"), "trader-data"):
+        path = os.path.join(here, rel, "marketdata.py")
+        if os.path.exists(path):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("trader_marketdata", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+def make_data(source, config_path):
+    """{'md': module, 'st': settings} for --source and trader/config.json, or None (Yahoo only, as before)."""
+    md = _marketdata()
+    if md is None:
+        if source == "alpaca":
+            raise TMError("--source alpaca needs the trader-data folder next to trader-timemachine")
+        return None
+    try:
+        return {"md": md, "st": md.settings(source, config_path)}
+    except md.DataError as e:
+        raise TMError(str(e))
+
+
 # ---------------------------------------------------------------- time (copied from trader-alerts)
 
 def _nth_sunday(year, month, n):
@@ -786,6 +813,9 @@ def report(doc):
         % (m["avg_R"], p["risk_per_share"], ("+%g" % m["r_at_target"]), ),
         "",
     ]
+    if doc.get("source") == "alpaca":      # the odds change with the data: say which data (IEX is one exchange)
+        lines.insert(3, "Data: Alpaca %s feed, 5-minute bars. The odds move with the source: IEX volume and prices "
+                        "differ from Yahoo's." % (doc.get("feed") or ""))
     if h.get("rule"):
         ru = h["rule"]
         stop_words = {"or_mid": "opening-range midpoint", "or_low": "opening-range low",
@@ -870,11 +900,34 @@ def _write(path, doc):
 def compute(a):
     now = parse_now(a.now)
     plan = load_plan(a, now)
+    data = make_data(getattr(a, "source", None), getattr(a, "config", "trader/config.json"))
+    md = data["md"] if data else None
     if a.offline:
         text, source = read_offline(a.offline, plan["symbol"]), "offline"
+        if md:
+            try:
+                text = md.normalize_text(text, plan["symbol"], "5m")    # an Alpaca bars file reads like a Yahoo chart
+            except md.DataError as e:
+                raise TMError(str(e))
+    elif md:
+        sym = plan["symbol"]
+        try:
+            # history, so the age of the last bar does not matter; the replay needs 60 days of 5-minute bars
+            text, source, note = md.fetch_chart_text(sym, "5m", "60d", data["st"], lambda: fetch_chart(sym),
+                                                     check_stale=False)
+        except md.DataError as e:
+            raise TMError(str(e))
+        if note and note.startswith("Alpaca failed"):
+            print("timemachine.py: %s" % note, file=sys.stderr)
     else:
         text, source = fetch_chart(plan["symbol"]), "yahoo"
-    return time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, source)
+    doc = time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, source)
+    if source == "alpaca":
+        try:
+            doc["feed"] = json.loads(text)["chart"]["result"][0]["meta"].get("feed")
+        except (ValueError, KeyError, IndexError, TypeError):
+            pass
+    return doc
 
 
 def cmd_run(a):
@@ -929,7 +982,11 @@ def main(argv=None):
         p.add_argument("--seed", type=int, default=19)
         p.add_argument("--window", type=int, default=2, help="draw from the same time of day +- this many bars")
         p.add_argument("--until", help="end each replay at this time (default 16:00, the close)")
-        p.add_argument("--offline", metavar="FILE", help="a saved Yahoo chart JSON (.json or .json.gz), no network")
+        p.add_argument("--offline", metavar="FILE",
+                       help="a saved Yahoo chart or Alpaca bars JSON (.json or .json.gz), no network")
+        p.add_argument("--source", choices=["auto", "alpaca", "yahoo"],
+                       help="where the bars come from (default: config data.source, else auto)")
+        p.add_argument("--config", default="trader/config.json")
         p.add_argument("--now", help='pretend it is this time ("2026-10-19 10:15" New York, or ISO with Z)')
 
     p = sub.add_parser("run", help="replay the plan: 10,000 simulated sessions plus the history")

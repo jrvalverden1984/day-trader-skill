@@ -1,6 +1,6 @@
 # The Day Trader skill
 
-11 Claude skills for day trading: scan thousands of charts, track breaking news, time every entry and exit, and replay every outcome before you risk a dollar.
+12 Claude skills for day trading: scan thousands of charts, track breaking news, time every entry and exit, and replay every outcome before you risk a dollar.
 
 Free, MIT, no signup, no API key. The tools are plain Python that read free
 public data: Yahoo Finance charts, Nasdaq Trader's symbol lists, SEC EDGAR
@@ -57,10 +57,15 @@ The tools need Python 3.8 or newer. Nothing to pip install. The SEC tools
 email in `trader/config.json` (`"sec_user_agent": "Your Name you@example.com"`)
 or in the `SEC_USER_AGENT` environment variable.
 
-## The eleven
+## The twelve
+
+Eleven skills do the trading work. The twelfth, `/trader-data`, is the data
+layer under them: it reads Alpaca's market data next to Yahoo Finance, so
+Yahoo is not the only source, and it says where every number came from.
 
 | command | job | what it does |
 | --- | --- | --- |
+| `/trader-data` | Market Data | Reads bars from Alpaca (free IEX feed, read only) and Yahoo, checks them, and compares the two. Needs no key for Yahoo; Alpaca needs two environment variables. |
 | `/trader-scanner` | Chart Scanner | Scans thousands of charts for setups: opening-range breakouts, flags, oversold bounces. |
 | `/trader-news` | News Monitor | Tracks breaking news on every stock you watch and flags what moves it. |
 | `/trader-entry` | Entry Timer | Watches a setup bar by bar and tells you the moment to get in. |
@@ -126,6 +131,8 @@ All standard-library Python. The data tools read public endpoints and are
 polite about it.
 
 ```bash
+python3 trader-data/marketdata.py check                                # Alpaca keys set? which feed? which source?
+python3 trader-data/marketdata.py compare TSLA --range 5d              # Alpaca against Yahoo, bar by bar
 python3 trader-scanner/scan.py universe                                # ~5,900 US stocks, Nasdaq Trader
 python3 trader-scanner/scan.py daily                                   # pre-market setups, whole universe
 python3 trader-scanner/scan.py orb --at 10:15                          # opening-range breakouts so far
@@ -199,6 +206,7 @@ wash sales likely. Nothing here is tax advice.
 ## Files
 
 ```
+trader-data/        SKILL.md, marketdata.py
 trader-scanner/     SKILL.md, scan.py
 trader-news/        SKILL.md, news.py
 trader-entry/       SKILL.md, entry.py

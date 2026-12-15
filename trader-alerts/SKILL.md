@@ -42,7 +42,9 @@ python3 "${CLAUDE_SKILL_DIR}/alerts.py" reset tsla-plan-stop
 ```
 
 `--now "2026-10-19 15:55"` pins the clock (New York time); `--offline DIR`
-reads saved quote files instead of the network.
+reads saved quote files (`<source>-<TICKER>.json|csv`, and `alpaca-<TICKER>.json`
+for Alpaca bars) instead of the network. `--source` and `--config` apply to
+`quote` and `check`.
 
 ## What it reads and writes
 
@@ -71,7 +73,17 @@ close, so "flat by close" at 15:55 rings at 12:55 on those days.
 
 ## Quotes
 
-- `yahoo` (default): `query2.finance.yahoo.com/v8/finance/chart/<TICKER>`, an
+- `--source auto|alpaca|yahoo|stooq`. The default is the `data.source` of
+  `trader/config.json`, else `auto`: Alpaca when `ALPACA_API_KEY` and
+  `ALPACA_SECRET_KEY` are set (see trader-data), otherwise Yahoo. If Alpaca
+  fails in `auto`, the quote comes from Yahoo and a note starting "Alpaca
+  failed" goes to stderr. `--source alpaca` never falls back. The feed (iex or
+  sip) is never switched silently. Each quote in the output and in
+  `trader/prices.json` (`detail.<TICKER>.source`) says where it came from.
+- A STALE Alpaca quote (during the session the last 5-minute bar is older than
+  two intervals, or there is none today) is reported as an error and never
+  rings an alert. Say so and offer `--source yahoo` for that check.
+- `yahoo`: `query2.finance.yahoo.com/v8/finance/chart/<TICKER>`, an
   unofficial free JSON endpoint, one request per ticker, half a second apart.
   On a 429 it waits and tries once more; on a 429 or a 5xx after that it
   tries `query1`. It identifies itself as `day-trader-skill/2.0`.

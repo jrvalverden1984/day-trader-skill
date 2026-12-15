@@ -97,6 +97,33 @@ class PlanError(Exception):
     pass
 
 
+def _marketdata():
+    """The shared trader-data module (Alpaca next to Yahoo), or None when its folder is not beside this one."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in (os.path.join("..", "trader-data"), "trader-data"):
+        path = os.path.join(here, rel, "marketdata.py")
+        if os.path.exists(path):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("trader_marketdata", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+def make_data(source, cfg):
+    """{'md': module, 'st': settings} for --source and trader/config.json, or None (Yahoo only, as before)."""
+    md = _marketdata()
+    if md is None:
+        if source == "alpaca":
+            raise PlanError("--source alpaca needs the trader-data folder next to trader-exit")
+        return None
+    try:
+        return {"md": md, "st": md.settings(source, config=cfg)}
+    except md.DataError as e:
+        raise PlanError(str(e))
+
+
 # ---------------------------------------------------------------- time
 
 def _nth_sunday(year, month, n):
@@ -390,8 +417,10 @@ def read_text(path):
         return fh.read()
 
 
-def load_chart(sym, interval, day, offline=None):
+def load_chart(sym, interval, day, offline=None, data=None):
+    """One session's bars (for an ATR stop). `data` is make_data()'s answer; without it, Yahoo only."""
     ysym = sym.upper().replace(".", "-")
+    md = (data or {}).get("md")
     if offline:
         path = offline
         if os.path.isdir(offline):
@@ -402,14 +431,30 @@ def load_chart(sym, interval, day, offline=None):
             raise PlanError("no offline file %s" % path)
         try:
             text = read_text(path)
+            if md:
+                text = md.normalize_text(text, sym, interval)    # an Alpaca bars file reads like a Yahoo chart
         except (OSError, ValueError) as e:
             raise PlanError("could not read %s: %s" % (path, e))
+        except Exception as e:
+            if md and isinstance(e, md.DataError):
+                raise PlanError(str(e))
+            raise
     else:
         back = (to_eastern(utc_now()).date() - day).days
         rng = "1d" if back <= 0 else "5d" if back <= 6 else "1mo" if back <= 28 else "60d"
         if interval == "1m" and back > 6:
             raise PlanError("Yahoo keeps 1-minute bars for about a week")
-        text = yahoo_get("/v8/finance/chart/%s?range=%s&interval=%s" % (ysym, rng, interval))
+        ypath = "/v8/finance/chart/%s?range=%s&interval=%s" % (ysym, rng, interval)
+        if md:
+            try:
+                text, _, note = md.fetch_chart_text(sym, interval, rng, data["st"], lambda: yahoo_get(ypath),
+                                                    check_stale=False)
+            except md.DataError as e:
+                raise PlanError(str(e))
+            if note and note.startswith("Alpaca failed"):
+                print("exit.py: %s" % note, file=sys.stderr)
+        else:
+            text = yahoo_get(ypath)
     try:
         data = json.loads(text)
         res = data["chart"]["result"]
@@ -436,7 +481,8 @@ def load_chart(sym, interval, day, offline=None):
         h, lo = at("high", i), at("low", i)
         bars.append({"t": int(t), "h": float(c if h is None else h), "l": float(c if lo is None else lo),
                      "c": float(c)})
-    return {"bars": bars, "data_time": meta.get("regularMarketTime")}
+    return {"bars": bars, "data_time": meta.get("regularMarketTime"),
+            "source": meta.get("source") or "yahoo", "feed": meta.get("feed")}
 
 
 def session_bars(chart, day, interval, upto_slot=None, now_utc=None):
@@ -583,8 +629,10 @@ def build_plan(a, now_utc):
         day = to_eastern(now_utc).date()
     entry_time = parse_clock(info["entry_time"], "the entry time") if info["entry_time"] else None
     atr = atr_n = None
+    chart = None
     if stop_rule == "atr":
-        chart = load_chart(info["symbol"], info["interval"], day, a.offline)
+        chart = load_chart(info["symbol"], info["interval"], day, a.offline,
+                           make_data(getattr(a, "source", None), cfg))
         bars = session_bars(chart, day, info["interval"], info["entry_bar"], parse_now(a.now) if a.now else None)
         if len(bars) < 3:
             raise PlanError("an atr stop needs at least 3 closed %s bars of %s on %s by the entry; found %d"
@@ -608,6 +656,9 @@ def build_plan(a, now_utc):
     if atr is not None:
         plan["atr"] = round(atr, 4)
         plan["atr_bars"] = atr_n
+        if chart and chart.get("source") == "alpaca":      # the plan says which data its ATR came from
+            plan["atr_source"] = "alpaca"
+            plan["atr_feed"] = chart.get("feed")
     warnings = []
     if flat_note:
         warnings.append("Flat-by %s: %s." % (flat_by, flat_note))
@@ -711,7 +762,9 @@ def main(argv=None):
     p.add_argument("--target", help="2R (default), 1R, 1.5R, price:X")
     p.add_argument("--flat-by", help="HH:MM New York (default: config flat_by, 15:55)")
     p.add_argument("--config", default="trader/config.json")
-    p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON for an atr stop")
+    p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart or Alpaca bars JSON for an atr stop")
+    p.add_argument("--source", choices=["auto", "alpaca", "yahoo"],
+                   help="where an atr stop's bars come from (default: config data.source, else auto)")
     p.add_argument("--now", help='pretend it is this New York time, e.g. "2026-10-19 10:15"')
     p.add_argument("--write", nargs="?", const="trader/plan.json", metavar="PATH",
                    help="save the plan (default trader/plan.json)")

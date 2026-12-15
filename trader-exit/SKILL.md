@@ -36,7 +36,9 @@ python3 "${CLAUDE_SKILL_DIR}/exit.py" show                          # the curren
 
 Other flags: `--flat-by 15:55`, `--json`, `--now "2026-10-19 10:15"` (New
 York time), `--entry PRICE` with a waiting entry.json to plan ahead, `--setup
-level`, `--offline FILE` (a saved Yahoo chart JSON for an ATR stop).
+level`, `--offline FILE` (a saved Yahoo chart or Alpaca bars JSON for an ATR
+stop), `--source auto|alpaca|yahoo` (where an ATR stop's bars come from; see
+`/trader-data`). An ATR plan from Alpaca records `atr_source` and `atr_feed`.
 
 ## What it reads and writes
 

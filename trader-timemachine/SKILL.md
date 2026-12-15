@@ -40,8 +40,17 @@ python3 "${CLAUDE_SKILL_DIR}/timemachine.py" chart --from           # ASCII fan 
 ```
 
 Other flags: `--replays N`, `--seed N` (default 19), `--window N` (default 2
-bars), `--offline FILE` (a saved Yahoo chart JSON, `.json` or `.json.gz`),
-`--now "2026-10-19 10:15"` (New York time) to pin the clock.
+bars), `--offline FILE` (a saved Yahoo chart or Alpaca bars JSON, `.json` or
+`.json.gz`), `--now "2026-10-19 10:15"` (New York time) to pin the clock,
+`--source auto|alpaca|yahoo` (default `auto`, or `data.source` in
+`trader/config.json`).
+
+The odds depend on the data. With Alpaca the result records `source` and
+`feed`, and the report opens with a `Data:` line. The free IEX feed is one
+exchange: a thin stock can miss 5-minute bars that Yahoo has, so fewer full
+sessions are usable, and volumes and prices differ a little from Yahoo's. Run
+the same plan with `--source yahoo` to see how much the answer moves. See
+`/trader-data`.
 
 ## What it reads and writes
 

@@ -69,6 +69,7 @@ Exit code 0 when the scan found something, 1 when it did not or could not run.
 """
 
 import argparse
+import calendar
 import datetime
 import gzip
 import json
@@ -137,6 +138,49 @@ LABEL = dict(SETUPS)
 
 class ScanError(Exception):
     pass
+
+
+ALPACA_BATCH = {"1d": 100, "5m": 50}   # symbols per Alpaca bars request (the module pages the bars)
+IEX_VOLUME_SHARE = 0.025               # rough share of US volume that trades on IEX: an estimate to calibrate
+                                       # with `trader-data compare` once real Alpaca data is available
+DAILY_MIN_VOLUME = 1000000
+
+
+def _marketdata():
+    """The shared trader-data module (Alpaca next to Yahoo), or None when its folder is not beside this one."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in (os.path.join("..", "trader-data"), "trader-data"):
+        path = os.path.join(here, rel, "marketdata.py")
+        if os.path.exists(path):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("trader_marketdata", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+def make_data(source, cfg):
+    """{'md': module, 'st': settings} for --source and the config file path `cfg`, or None (Yahoo only, as before)."""
+    md = _marketdata()
+    if md is None:
+        if source == "alpaca":
+            raise ScanError("--source alpaca needs the trader-data folder next to trader-scanner")
+        return None
+    try:
+        return {"md": md, "st": md.settings(source, config_path=cfg)}
+    except md.DataError as e:
+        raise ScanError(str(e))
+
+
+def pick_source(dc):
+    """'alpaca' or 'yahoo' for a live run."""
+    if not dc:
+        return "yahoo"
+    try:
+        return dc["md"].choose_source(dc["st"])[0]
+    except dc["md"].DataError as e:
+        raise ScanError(str(e))
 
 
 # ---------------------------------------------------------------- time
@@ -361,11 +405,33 @@ def _absorb(doc, name_hint, data, errors):
             data[sym] = parse_chart(doc, sym)
         except ScanError as e:
             errors[sym] = str(e)
+    elif isinstance(doc, dict) and "bars" in doc and isinstance(doc["bars"], (dict, list)):
+        _absorb_alpaca(doc, name_hint, data, errors)
     elif isinstance(doc, dict):
         for k, v in doc.items():
             _absorb(v, k, data, errors)
     else:
         raise ScanError("offline file %s is not a spark answer, a v8 chart or a bundle" % name_hint)
+
+
+def _absorb_alpaca(doc, name_hint, data, errors):
+    """An Alpaca bars answer ({"bars": {SYM: [...]}} or one symbol's list, named by the file) -> data / errors."""
+    md = _marketdata()
+    if md is None:
+        raise ScanError("an offline Alpaca file needs the trader-data folder next to trader-scanner")
+    rows = doc["bars"]
+    if isinstance(rows, list):
+        sym = (doc.get("symbol") or name_hint or "").upper()
+        if not sym:
+            raise ScanError("an offline Alpaca file with one symbol needs a name: call it <TICKER>.json")
+        rows = {sym: rows}
+    for sym, bars in rows.items():
+        sym = sym.upper().replace("-", ".")
+        try:
+            text = md.normalize_text(json.dumps({"bars": bars, "symbol": sym}), sym)
+            data[sym] = parse_chart(text, sym)
+        except (md.DataError, ScanError) as e:
+            errors[sym] = str(e)
 
 
 def load_offline(path):
@@ -383,7 +449,7 @@ def load_offline(path):
             if isinstance(doc, dict) and ("chart" in doc or "spark" in doc):
                 _absorb(doc, "" if "spark" in doc else _stem(f), data, errors)
             else:
-                _absorb(doc, "", data, errors)
+                _absorb(doc, _stem(f) if isinstance(doc, dict) and "bars" in doc else "", data, errors)
     elif os.path.isfile(path):
         try:
             doc = json.loads(_read_maybe_gz(path))
@@ -768,6 +834,80 @@ def fetch_spark(symbols, rng, interval, pause, a=None):
     return data, failed
 
 
+def _clock(now_utc):
+    """A naive UTC datetime -> epoch seconds."""
+    return calendar.timegm(now_utc.timetuple())
+
+
+def alpaca_series(sym, bars, feed):
+    """Alpaca bars -> the {t, c, o, h, l, v, meta} series the scan functions read."""
+    meta = {"symbol": to_yahoo(sym), "source": "alpaca", "feed": feed}
+    if bars:
+        meta["regularMarketPrice"] = bars[-1]["c"]
+        meta["regularMarketVolume"] = bars[-1]["v"]
+    return {"t": [b["t"] for b in bars], "c": [b["c"] for b in bars], "o": [b["o"] for b in bars],
+            "h": [b["h"] for b in bars], "l": [b["l"] for b in bars], "v": [b["v"] for b in bars],
+            "meta": meta}
+
+
+def fetch_alpaca(symbols, interval, start, end, pause, dc, a=None):
+    """Alpaca bars in batches. -> ({SYM: series}, {SYM: error}). A series that fails its checks is an error."""
+    md, st = dc["md"], dc["st"]
+    data, failed = {}, {}
+    size = ALPACA_BATCH.get(interval, 50)
+    batches = [symbols[i:i + size] for i in range(0, len(symbols), size)]
+    for k, batch in enumerate(batches):
+        if k and pause:
+            SLEEP(pause)
+        try:
+            got = md.alpaca_bars(batch, interval, start, end, st["alpaca_feed"])
+        except md.DataError as e:
+            for s in batch:
+                failed[s] = str(e)
+            continue
+        for s in batch:
+            bars = got.get(s.upper())
+            if not bars:
+                failed[s] = "no data from Alpaca"
+                continue
+            if interval != "1d" and st.get("regular_only", True):
+                bars = md.keep_regular(bars)
+            ser = md.make_series(s, interval, bars, "alpaca", st["alpaca_feed"], None, None, [])
+            if ser["status"] == "INVALID":
+                failed[s] = "Alpaca data failed its checks: %s" % "; ".join(ser["reasons"])
+                continue
+            data[s] = alpaca_series(s, bars, st["alpaca_feed"])
+        if a is not None and len(batches) > 25 and (k + 1) % 50 == 0:
+            progress(a, "  alpaca %d of %d requests" % (k + 1, len(batches)))
+    return data, failed
+
+
+def stage1(a, dc, symbols, interval, yahoo_rng, alpaca_start, alpaca_end):
+    """Live bars for the whole list from Alpaca or Yahoo. -> (data, failed, source, feed).
+    In auto, if Alpaca gave nothing at all, Yahoo answers and a note goes to stderr."""
+    src = pick_source(dc)
+    if src == "alpaca":
+        progress(a, "Fetching %s bars for %s symbols from Alpaca (%s feed)..."
+                 % (interval, "{:,}".format(len(symbols)), dc["st"]["alpaca_feed"]))
+        data, failed = fetch_alpaca(symbols, interval, alpaca_start, alpaca_end, a.pause, dc, a)
+        if data or dc["st"]["source"] != "auto":
+            return data, failed, "alpaca", dc["st"]["alpaca_feed"]
+        why = next(iter(failed.values()), "no answer")
+        print("scan.py: Alpaca failed (%s): used Yahoo instead" % why, file=sys.stderr)
+    progress(a, "Fetching %s bars for %s symbols (%d spark requests)..."
+             % (interval, "{:,}".format(len(symbols)), (len(symbols) + SPARK_MAX - 1) // SPARK_MAX))
+    data, failed = fetch_spark(symbols, yahoo_rng, interval, a.pause, a)
+    return data, failed, "yahoo", None
+
+
+def data_label(data):
+    """('alpaca', feed) when every series came from Alpaca, else ('yahoo', None). For offline runs."""
+    metas = [(s.get("meta") or {}) for s in data.values()]
+    if metas and all(m.get("source") == "alpaca" for m in metas):
+        return "alpaca", metas[0].get("feed")
+    return "yahoo", None
+
+
 def read_symbols(a, offline_syms=None):
     if a.symbols:
         syms = [s for s in re.split(r"[,\s]+", a.symbols.upper()) if s]
@@ -888,17 +1028,30 @@ def cmd_daily(a):
         data, failed = load_offline(a.offline)
         offline_syms = sorted(set(data) | set(failed))
     symbols = read_symbols(a, offline_syms)
+    dc = None if a.offline else make_data(getattr(a, "source", None), getattr(a, "config", "trader/config.json"))
     if not a.offline:
-        progress(a, "Fetching daily closes for %s symbols (%d spark requests)..."
-                 % ("{:,}".format(len(symbols)), (len(symbols) + SPARK_MAX - 1) // SPARK_MAX))
-        data, failed = fetch_spark(symbols, "3mo", "1d", a.pause, a)
+        clock = _clock(now)
+        data, failed, src, feed = stage1(a, dc, symbols, "1d", "3mo", clock - 95 * 86400, clock)
+    else:
+        src, feed = data_label(data)
+    min_volume = a.min_volume
+    if min_volume is None:
+        min_volume = DAILY_MIN_VOLUME
+        if src == "alpaca" and feed == "iex":
+            min_volume = int(DAILY_MIN_VOLUME * IEX_VOLUME_SHARE)
+            progress(a, "IEX volume is a fraction of the whole market's: the default volume floor is %s "
+                        "shares here (about %d%% of %s). Set --min-volume to choose your own."
+                     % ("{:,}".format(min_volume), round(IEX_VOLUME_SHARE * 100), "{:,}".format(DAILY_MIN_VOLUME)))
+    a.min_volume = min_volume
     hits, counts, last_date = scan_daily(data, symbols, now, a.min_price, a.min_volume)
     nfailed = len(symbols) - counts["fetched"]
     as_of = ("%s close" % last_date.isoformat()) if last_date else None
     doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "daily",
            "as_of": as_of, "universe": len(symbols), "scanned": counts["scanned"], "failed": nfailed,
-           "source": "yahoo", "filters": {"min_price": a.min_price, "min_volume": a.min_volume},
+           "source": src, "filters": {"min_price": a.min_price, "min_volume": a.min_volume},
            "note": NOTE, "hits": hits}
+    if feed:
+        doc["feed"] = feed
     if a.offline:
         doc["offline"] = os.path.basename(a.offline.rstrip("/"))
     if not a.no_write:
@@ -907,8 +1060,9 @@ def cmd_daily(a):
         print(json.dumps(dict(doc, counts=counts, seconds=round(time.time() - t0, 1)), indent=2))
         return 0 if hits else 1
     local = to_eastern(now)
-    print("Daily scan, %s ET, closes through %s (Yahoo spark, daily closes only)." % (
-        local.strftime("%a %Y-%m-%d %H:%M"), last_date.isoformat() if last_date else "nothing"))
+    print("Daily scan, %s ET, closes through %s (%s, daily closes only)." % (
+        local.strftime("%a %Y-%m-%d %H:%M"), last_date.isoformat() if last_date else "nothing",
+        ("Alpaca %s feed" % feed) if src == "alpaca" else "Yahoo spark"))
     print("Fetched %s of %s charts%s. %s passed the liquidity filter ($%s+ and %s+ shares)%s; "
           "%s scanned." % ("{:,}".format(counts["fetched"]), "{:,}".format(len(symbols)),
                            (" (%s failed or had no data)" % "{:,}".format(nfailed)) if nfailed else "",
@@ -960,23 +1114,30 @@ def cmd_orb(a):
     day, cutoff = orb_window(now, at, a.or_minutes, until, explicit_day)
     symbols = read_symbols(a, offline_syms)
     confirm = None
-    if not a.offline:
+    src, feed = "yahoo", None
+    if a.offline:
+        src, feed = data_label(data)
+    else:
+        dc = make_data(getattr(a, "source", None), a.config)
         today = to_eastern(parse_now(None)).date()
-        if (today - day).days > 6:
+        if pick_source(dc) == "yahoo" and (today - day).days > 6:
             raise ScanError("Yahoo's free 5-minute history is short: replay %s with --offline" % day.isoformat())
         rng = "1d" if day == today else "5d"
-        progress(a, "Stage 1: 5-minute closes for %s symbols (%d spark requests)..."
-                 % ("{:,}".format(len(symbols)), (len(symbols) + SPARK_MAX - 1) // SPARK_MAX))
-        data, failed = fetch_spark(symbols, rng, "%dm" % BAR_MIN, a.pause, a)
-        done = []
+        md = dc["md"] if dc else None
+        a_start = md.et_epoch(day, 4, 0) if md else 0
+        a_end = min(_clock(now), md.et_epoch(day, 16, 0)) if md else 0
+        data, failed, src, feed = stage1(a, dc, symbols, "%dm" % BAR_MIN, rng, a_start, a_end)
+        if src == "yahoo":
+            done = []
 
-        def confirm(sym):
-            if a.pause:
-                SLEEP(a.pause)
-            done.append(sym)
-            if len(done) % 50 == 0:
-                progress(a, "  stage 2: %d v8 charts so far" % len(done))
-            return parse_chart(yahoo_get(chart_path(sym, rng, "%dm" % BAR_MIN)), sym)
+            def confirm(sym):
+                if a.pause:
+                    SLEEP(a.pause)
+                done.append(sym)
+                if len(done) % 50 == 0:
+                    progress(a, "  stage 2: %d v8 charts so far" % len(done))
+                return parse_chart(yahoo_get(chart_path(sym, rng, "%dm" % BAR_MIN)), sym)
+        # Alpaca bars already carry real highs and lows: there is no stage 2 to run
     hits, counts, failed2 = scan_orb(data, symbols, day, cutoff, a.or_minutes, a.min_price, a.min_volume, confirm,
                                      a.max_confirm)
     failed = dict(failed or {})
@@ -985,9 +1146,11 @@ def cmd_orb(a):
     as_of = "%s %s ET" % (day.isoformat(), cutoff.strftime("%H:%M"))
     doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "orb",
            "as_of": as_of, "universe": len(symbols), "scanned": counts["scanned"], "failed": nfailed,
-           "unconfirmed": counts["unconfirmed"], "source": "yahoo", "or_minutes": a.or_minutes,
+           "unconfirmed": counts["unconfirmed"], "source": src, "or_minutes": a.or_minutes,
            "interval": "%dm" % BAR_MIN,
            "filters": {"min_price": a.min_price, "min_volume": a.min_volume}, "note": NOTE, "hits": hits}
+    if feed:
+        doc["feed"] = feed
     if a.offline:
         doc["offline"] = os.path.basename(a.offline.rstrip("/"))
     if not a.no_write:
@@ -995,8 +1158,12 @@ def cmd_orb(a):
     if a.json:
         print(json.dumps(dict(doc, counts=counts, seconds=round(time.time() - t0, 1)), indent=2))
         return 0 if hits else 1
-    print("Opening-range breakout scan, %s %s ET: %d-minute range (9:30 to %s), 5-minute bars, Yahoo."
-          % (day_label(day), clock_label(cutoff), a.or_minutes, clock_label(slot(day, a.or_minutes // BAR_MIN))))
+    print("Opening-range breakout scan, %s %s ET: %d-minute range (9:30 to %s), 5-minute bars, %s."
+          % (day_label(day), clock_label(cutoff), a.or_minutes, clock_label(slot(day, a.or_minutes // BAR_MIN)),
+             ("Alpaca %s feed" % feed) if src == "alpaca" else "Yahoo"))
+    if src == "alpaca" and feed == "iex":
+        print("IEX is one exchange: thin stocks miss 5-minute bars and are dropped as unusable, and volume "
+              "is a fraction of the whole market's.")
     print("Fetched %s of %s charts%s; %s usable%s; %s candidates, %s confirmed with real highs and lows."
           % ("{:,}".format(counts["fetched"]), "{:,}".format(len(symbols)),
              (" (%s failed or had no data)" % "{:,}".format(nfailed)) if nfailed else "",
@@ -1045,7 +1212,12 @@ def main(argv=None):
         p.add_argument("--universe", help="symbol list, one SYMBOL|Name a line (default %s)" % DEFAULT_UNIVERSE)
         p.add_argument("--limit", type=int, help="scan only the first N symbols")
         p.add_argument("--min-price", type=float, default=min_price)
-        p.add_argument("--min-volume", type=int, default=min_volume)
+        p.add_argument("--min-volume", type=int, default=min_volume,
+                       help="shares traded (daily: %s; with Alpaca iex the default is scaled down)" % "{:,}".format(DAILY_MIN_VOLUME)
+                       if min_volume is None else None)
+        p.add_argument("--source", choices=["auto", "alpaca", "yahoo"], default=None,
+                       help="where the bars come from (default: config data.source, else auto)")
+        p.add_argument("--config", default="trader/config.json")
         p.add_argument("--offline", metavar="PATH", help="fixture folder or file instead of the network")
         p.add_argument("--now", help='pretend it is this time ("2026-10-19 10:15" New York, or ...Z)')
         p.add_argument("--out", default="trader/watchlist.json")
@@ -1056,7 +1228,7 @@ def main(argv=None):
         p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("daily", help="pre-market setups from daily closes")
-    common(p, 5.0, 1000000)
+    common(p, 5.0, None)
     p = sub.add_parser("orb", help="opening-range breakouts so far today")
     common(p, 5.0, 0)
     p.add_argument("--or-minutes", type=int, default=15)
@@ -1064,7 +1236,6 @@ def main(argv=None):
                    help="v8 charts to fetch in stage 2, most traded first (%d; 0 = all)" % MAX_CONFIRM)
     p.add_argument("--at", help="cut the clock at this New York time, HH:MM")
     p.add_argument("--until", help="no new entries after HH:MM (default: config no_entries_after, 15:30)")
-    p.add_argument("--config", default="trader/config.json")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()

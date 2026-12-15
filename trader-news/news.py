@@ -28,6 +28,10 @@ Sources, one request each per ticker:
   - The move: Yahoo Finance's chart endpoint (unofficial, can lag), the last
     price against yesterday's close:
     https://query2.finance.yahoo.com/v8/finance/chart/<TICKER>?range=1d&interval=5m
+    --source auto|alpaca|yahoo (default: config "data" source, else auto) lets
+    Alpaca (via ../trader-data, keys in ALPACA_API_KEY / ALPACA_SECRET_KEY)
+    answer instead; auto falls back to Yahoo with a stderr note. A STALE Alpaca
+    chart shows no move for that ticker. Headlines and filings stay as above.
 
 Times print in New York time (ET). State: trader/state/news.json remembers
 what you have seen (30 days), so an item shows once. Offline: --offline DIR
@@ -90,6 +94,33 @@ KEYWORDS = [
 
 class NewsError(Exception):
     pass
+
+
+def _marketdata():
+    """The shared trader-data module (Alpaca next to Yahoo), or None when its folder is not beside this one."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in (os.path.join("..", "trader-data"), "trader-data"):
+        path = os.path.join(here, rel, "marketdata.py")
+        if os.path.exists(path):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("trader_marketdata", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+def make_data(source, config="trader/config.json"):
+    """{'md': module, 'st': settings} for --source and trader/config.json, or None (Yahoo only, as before)."""
+    md = _marketdata()
+    if md is None:
+        if source == "alpaca":
+            raise NewsError("--source alpaca needs the trader-data folder next to trader-news")
+        return None
+    try:
+        return {"md": md, "st": md.settings(source, config)}
+    except md.DataError as exc:
+        raise NewsError(str(exc))
 
 
 # ---------------------------------------------------------------- time
@@ -299,25 +330,58 @@ def parse_chart(data, ticker):
     prev = meta.get("chartPreviousClose") or meta.get("previousClose")
     if not price or not prev:
         raise NewsError("chart for %s has no price" % ticker)
+    src = meta.get("source") or "yahoo"
+    if meta.get("dataStatus") == "STALE":
+        raise NewsError("%s data for %s is STALE (%s): no move shown" % (
+            src.capitalize(), ticker, "; ".join(meta.get("dataReasons") or ["old bars"])))
     when = meta.get("regularMarketTime")
-    return {"ticker": ticker, "price": round(float(price), 2), "prev_close": round(float(prev), 2),
-            "pct": round((float(price) / float(prev) - 1) * 100, 2),
-            "time": _dt.datetime.fromtimestamp(when, _dt.timezone.utc) if when else None}
+    out = {"ticker": ticker, "price": round(float(price), 2), "prev_close": round(float(prev), 2),
+           "pct": round((float(price) / float(prev) - 1) * 100, 2),
+           "time": _dt.datetime.fromtimestamp(when, _dt.timezone.utc) if when else None,
+           "source": src}
+    if meta.get("feed"):
+        out["feed"] = meta["feed"]
+    return out
 
 
-def collect_moves(fetcher, watch, errors=None):
+def _yahoo_chart(fetcher, t, name):
+    try:
+        return fetcher.get(CHART % ("query2", yahoo_symbol(t)), name)
+    except NewsError as exc:
+        if fetcher.offline or not re.search(r"HTTP (429|5\d\d)", str(exc)):
+            raise
+        return fetcher.get(CHART % ("query1", yahoo_symbol(t)), name)
+
+
+def collect_moves(fetcher, watch, errors=None, data=None, now=None):
+    """Today's move per ticker. `data` (from make_data) lets Alpaca answer, with Yahoo as the fallback in
+    auto; `now` is an epoch for the staleness check. A STALE Alpaca chart shows no move for that ticker."""
     errors = [] if errors is None else errors
+    mode = data["st"]["source"] if data else "yahoo"
     out = []
     for t in sorted(watch):
-        name = "chart-%s.json" % t
         try:
-            try:
-                data = fetcher.get(CHART % ("query2", yahoo_symbol(t)), name)
-            except NewsError as exc:
-                if fetcher.offline or not re.search(r"HTTP (429|5\d\d)", str(exc)):
-                    raise
-                data = fetcher.get(CHART % ("query1", yahoo_symbol(t)), name)
-            out.append(parse_chart(data, t))
+            if mode == "yahoo" or not data:
+                raw = _yahoo_chart(fetcher, t, "chart-%s.json" % t)
+            elif fetcher.offline:
+                kind = "chart" if mode == "auto" else mode
+                raw = fetcher.get(None, "%s-%s.json" % (kind, t))
+                if kind == "alpaca":
+                    try:
+                        raw = data["md"].normalize_text(raw.decode("utf-8"), t, "5m")
+                    except data["md"].DataError as exc:
+                        raise NewsError(str(exc))
+            else:
+                md = data["md"]
+                try:
+                    raw, _used, note = md.fetch_chart_text(
+                        t, "5m", "1d", data["st"],
+                        lambda t=t: _yahoo_chart(fetcher, t, "chart-%s.json" % t).decode("utf-8"), now, True)
+                except md.DataError as exc:
+                    raise NewsError(str(exc))
+                if note and note.startswith("Alpaca failed"):
+                    print("news: " + note, file=sys.stderr)
+            out.append(parse_chart(raw, t))
         except NewsError as exc:
             if not (fetcher.offline and "no file" in str(exc)):
                 errors.append("price for %s: %s" % (t, exc))
@@ -440,9 +504,10 @@ def render_moves(moves, move_pct=MOVE_PCT):
     for m in moves:
         flag = "MOVING" if abs(m["pct"]) >= move_pct else ""
         when = (" at %s ET" % to_eastern(m["time"]).strftime("%H:%M")) if m.get("time") else ""
-        out.append("%-6s %s %+.2f%% vs yesterday's close %s%s  %s" % (
+        via = (" [Alpaca %s]" % m["feed"] if m.get("feed") else " [Alpaca]") if m.get("source") == "alpaca" else ""
+        out.append("%-6s %s %+.2f%% vs yesterday's close %s%s%s  %s" % (
             m["ticker"], "{:,.2f}".format(m["price"]), m["pct"], "{:,.2f}".format(m["prev_close"]),
-            when, flag))
+            when, via, flag))
     return out
 
 
@@ -493,6 +558,8 @@ def main(argv=None):
     ap.add_argument("--move-pct", type=float, default=MOVE_PCT, help="flag a move this big (percent)")
     ap.add_argument("--user-agent", help="SEC User-Agent: \"Your Name you@example.com\"")
     ap.add_argument("--config", default="trader/config.json")
+    ap.add_argument("--source", choices=["auto", "alpaca", "yahoo"], default=None,
+                    help="where today's move comes from (default: config data.source, else auto)")
     ap.add_argument("--offline", metavar="DIR")
     ap.add_argument("--now", help="ISO time, for reproducible runs")
     ap.add_argument("--dry-run", action="store_true", help="do not update the state file")
@@ -523,7 +590,14 @@ def main(argv=None):
     items = collect(fetcher, watch, state, sec=sec, forms=forms, errors=errors)
     items = dedupe(tag(items, watch))
     shown = select(items, state, now, hours=args.hours, show_all=args.all)
-    moves = [] if args.no_moves else collect_moves(fetcher, watch, errors)
+    moves = []
+    if not args.no_moves:
+        try:
+            data = make_data(args.source, args.config)
+        except NewsError as exc:
+            errors.append("price source: %s (used Yahoo)" % exc)
+            data = None
+        moves =collect_moves(fetcher, watch, errors, data, int(now.timestamp()) if args.now else None)
     if args.json:
         mv = [dict(m, time=m["time"].isoformat() if m.get("time") else None,
                    moving=abs(m["pct"]) >= args.move_pct) for m in moves]

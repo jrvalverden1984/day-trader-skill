@@ -41,6 +41,17 @@ saved Yahoo chart JSON, `.json` or `.json.gz`, or a folder of
 `watch` with `--now` or `--offline` runs on a simulated clock and replays the
 day bar by bar without waiting.
 
+Data source: `--source auto|alpaca|yahoo` (default `auto`, or `data.source` in
+`trader/config.json`). `auto` reads Alpaca's bars when `ALPACA_API_KEY` and
+`ALPACA_SECRET_KEY` are set and Yahoo otherwise; if Alpaca fails, Yahoo takes
+over and one line on stderr says so. `--source alpaca` never falls back. The
+result and `trader/entry.json` carry `source` (and `feed`, iex or sip). An
+Alpaca bars file also works with `--offline`. Old data never triggers: if
+trader-data marks the bars STALE (last bar too old during the session), the
+status stays `waiting` and the reason says why. See `/trader-data`. The free
+IEX feed is one exchange, so volume ratios (`--min-volume-x`) are not the
+same as on Yahoo's consolidated volume.
+
 ## What it reads and writes
 
 | file | what |

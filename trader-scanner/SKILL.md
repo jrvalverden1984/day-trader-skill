@@ -37,8 +37,10 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --watchlist trader/watchlist.json --js
 
 Flags: `--min-price 5` and `--min-volume` (daily 1,000,000, orb 0),
 `--or-minutes 15`, `--max-confirm 200` (orb stage 2),
+`--source auto|alpaca|yahoo` (default: `data.source` in `trader/config.json`,
+else `auto`), `--config`,
 `--now "2026-10-19 10:15"` (New York time) to pin the clock, `--offline PATH`
-to read saved Yahoo files, `--no-write`, `--show N`, `--json`. Exit code 0
+to read saved Yahoo or Alpaca files, `--no-write`, `--show N`, `--json`. Exit code 0
 when the scan found something, 1 when it found nothing or could not run (the
 reason is one plain line).
 
@@ -133,6 +135,22 @@ are in the calendar.
 
 ## Data and limits
 
+- **Alpaca (through `trader-data`).** With `ALPACA_API_KEY` and
+  `ALPACA_SECRET_KEY` set, `auto` reads Alpaca's bars instead of Yahoo's:
+  100 symbols a request for daily bars and 50 for 5-minute bars (the module
+  pages them), so a 6,000-symbol daily scan is about 60 requests. Alpaca bars
+  carry real highs and lows, so the orb scan needs no stage 2. If Alpaca gives
+  nothing at all in `auto`, Yahoo answers and stderr says "Alpaca failed ...";
+  `--source alpaca` never falls back and an error says why. The feed (iex or
+  sip) is never switched silently. `watchlist.json` records `source` and `feed`.
+- **IEX is one exchange.** Its volume is a small share of the whole market's
+  and thin stocks miss 5-minute bars (a chart with a missing bar is dropped as
+  unusable, so the orb scan finds fewer usable charts than on Yahoo). When you
+  do not pass `--min-volume`, the daily floor on the iex feed is 25,000 shares
+  (2.5% of 1,000,000, a rough estimate of IEX's share; check it against real
+  data with `trader-data compare` and set your own number). Say this when the
+  numbers look small. Offline Alpaca files (`{"bars": {"TSLA": [...]}}`) work
+  with `--offline`.
 - Yahoo's chart and spark endpoints are free, unofficial and can lag. Bars are
   5-minute bars, bar by bar, never tick by tick. query2 first, query1 on a 429
   or 5xx, one retry after a 5-second wait on a 429.

@@ -108,6 +108,33 @@ class EntryError(Exception):
     pass
 
 
+def _marketdata():
+    """The shared trader-data module (Alpaca next to Yahoo), or None when its folder is not beside this one."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in (os.path.join("..", "trader-data"), "trader-data"):
+        path = os.path.join(here, rel, "marketdata.py")
+        if os.path.exists(path):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("trader_marketdata", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+def make_data(source, cfg):
+    """{'md': module, 'st': settings} for --source and trader/config.json, or None (Yahoo only, as before)."""
+    md = _marketdata()
+    if md is None:
+        if source == "alpaca":
+            raise EntryError("--source alpaca needs the trader-data folder next to trader-entry")
+        return None
+    try:
+        return {"md": md, "st": md.settings(source, config=cfg)}
+    except md.DataError as e:
+        raise EntryError(str(e))
+
+
 # ---------------------------------------------------------------- time
 
 def _nth_sunday(year, month, n):
@@ -351,19 +378,43 @@ def offline_file(path, sym):
     return path
 
 
-def get_chart(sym, interval, day=None, offline=None, today=None):
-    """Bars for one ticker, from Yahoo (range=1d for today) or a saved file."""
+def get_chart(sym, interval, day=None, offline=None, today=None, data=None):
+    """Bars for one ticker, from Alpaca or Yahoo (range=1d for today) or a saved file.
+    `data` is make_data()'s answer: without it this is Yahoo only, as before."""
     sym = sym.upper()
+    note = None
+    md = (data or {}).get("md")
     if offline:
         f = offline_file(offline, sym)
         try:
             text = read_text(f)
+            if md:
+                text = md.normalize_text(text, sym, interval)    # an Alpaca bars file reads like a Yahoo chart
         except (OSError, ValueError) as e:
             raise EntryError("could not read %s: %s" % (f, e))
+        except Exception as e:
+            if md and isinstance(e, md.DataError):
+                raise EntryError(str(e))
+            raise
     else:
         today = today or to_eastern(utc_now()).date()
-        text = yahoo_get(chart_path(sym, chart_range(day or today, today, interval), interval))
+        rng = chart_range(day or today, today, interval)
+        path = chart_path(sym, rng, interval)
+        if md:
+            try:
+                text, _, note = md.fetch_chart_text(sym, interval, rng, data["st"], lambda: yahoo_get(path),
+                                                    check_stale=(day or today) == today)
+            except md.DataError as e:
+                raise EntryError(str(e))
+            if note and note.startswith("Alpaca failed"):
+                print("entry.py: %s" % note, file=sys.stderr)
+        else:
+            text = yahoo_get(path)
     ch = parse_chart(text, sym)
+    meta = ch["meta"]
+    ch["source"] = meta.get("source") or "yahoo"
+    ch["feed"] = meta.get("feed")
+    ch["stale"] = list(meta.get("dataReasons") or []) if meta.get("dataStatus") == "STALE" else None
     if ch["symbol"] != yahoo_symbol(sym):
         raise EntryError("the chart file holds %s, not %s" % (ch["symbol"], sym))
     gran = ch["meta"].get("dataGranularity")
@@ -425,7 +476,9 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
            "interval": interval, "or_minutes": or_minutes, "now": local.strftime("%Y-%m-%d %H:%M:%S"), "status": "waiting",
            "phase": "", "reason": "", "opening_range": None, "level": None, "trigger": None,
            "last": None, "forming": None, "min_volume_x": min_volume_x,
-           "prev_close": chart.get("prev_close"), "calendar_known": day.year in CALENDAR_YEARS, "_bars": []}
+           "prev_close": chart.get("prev_close"), "calendar_known": day.year in CALENDAR_YEARS,
+           "source": chart.get("source") or "yahoo", "feed": chart.get("feed"), "_bars": []}
+    who = "Alpaca" if res["source"] == "alpaca" else "Yahoo"
     dt = chart.get("data_time")
     res["data_time"] = to_eastern(utc_of(dt)).strftime("%Y-%m-%d %H:%M:%S") if dt else None
     ok, why = trading_day(day)
@@ -466,9 +519,9 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
             else:
                 pending = b
                 res["forming"] = {"bar_start": hm(b["et"]), "closes": ampm(b["end"]), "price": r2(b["c"])}
-                res["lag_note"] = ("Yahoo's last trade is %s, before the %s bar's close: it counts once Yahoo "
-                                   "catches up (a minute at most)" % (to_eastern(utc_of(dt)).strftime("%H:%M:%S"),
-                                                                       short(b["et"])))
+                res["lag_note"] = ("%s's last trade is %s, before the %s bar's close: it counts once %s "
+                                   "catches up (a minute at most)" % (who, to_eastern(utc_of(dt)).strftime("%H:%M:%S"),
+                                                                       short(b["et"]), who))
         elif b["et"] <= local:
             res["forming"] = {"bar_start": hm(b["et"]), "closes": ampm(b["end"]), "price": r2(b["c"])}
     res["_bars"] = bars
@@ -491,7 +544,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
                 len(or_bars), n_or, short(or_end)))
             return res
         if not or_bars:
-            res.update(status="no-data", phase="open", reason="Yahoo sent no bars for the opening range")
+            res.update(status="no-data", phase="open", reason="%s sent no bars for the opening range" % who)
             return res
         lvl = max(b["h"] for b in or_bars)
     else:
@@ -515,6 +568,11 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         res["last"] = {"bar_start": hm(last["et"]), "close": r2(last["c"]),
                        "vs_level_pct": r2(100.0 * (last["c"] / lvl - 1))}
 
+    if trig and chart.get("stale"):
+        # old data never triggers an entry (trader-data marks it STALE)
+        res.update(status="waiting", phase="open", data_stale=True,
+                   reason="not triggering on stale %s data: %s" % (who, "; ".join(chart["stale"])))
+        return res
     if trig:
         vx = (trig["v"] / avg_vol) if avg_vol else None
         res.update(status="triggered", phase="open" if local < close_dt else "after-close",
@@ -524,11 +582,11 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
                           "volume": trig["v"], "volume_x": r2(vx), "pct_over": r2(100.0 * (trig["c"] / lvl - 1))}
         res["minutes_since"] = int((local - trig["end"]).total_seconds() // 60)
         if dt and utc_of(dt) < eastern_to_utc(trig["end"]):
-            res["data_note"] = ("Yahoo's last trade is %s, before this bar closed: its close can still move a cent or two"
-                                % to_eastern(utc_of(dt)).strftime("%H:%M:%S"))
+            res["data_note"] = ("%s's last trade is %s, before this bar closed: its close can still move a cent or two"
+                                % (who, to_eastern(utc_of(dt)).strftime("%H:%M:%S")))
         return res
     if not bars:
-        res.update(status="no-data", phase="open", reason="Yahoo sent no bars for %s yet" % day.isoformat())
+        res.update(status="no-data", phase="open", reason="%s sent no bars for %s yet" % (who, day.isoformat()))
         return res
     what = "close above the range high $%.2f" % lvl if setup == "orb" else "close above $%.2f" % lvl
     if local >= cutoff and not (pending and pending["end"] <= cutoff):
@@ -561,12 +619,15 @@ def entry_doc(res, now_utc):
     """trader/entry.json, the contract shape (plus a plain-words reason)."""
     t = res.get("trigger") or {}
     orr = res.get("opening_range")
-    return {"created_by": "trader-entry", "symbol": res["symbol"], "setup": res["setup"], "side": "buy",
-            "date": res["date"], "status": res["status"], "time": t.get("time"), "bar_start": t.get("bar_start"),
-            "bar_index": t.get("bar_index"), "price": t.get("price"), "level": res.get("level"),
-            "interval": res["interval"],
-            "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
-            "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+    doc = {"created_by": "trader-entry", "symbol": res["symbol"], "setup": res["setup"], "side": "buy",
+           "date": res["date"], "status": res["status"], "time": t.get("time"), "bar_start": t.get("bar_start"),
+           "bar_index": t.get("bar_index"), "price": t.get("price"), "level": res.get("level"),
+           "interval": res["interval"],
+           "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
+           "source": res.get("source") or "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+    if res.get("feed"):
+        doc["feed"] = res["feed"]       # Alpaca's iex or sip: they are not the same data
+    return doc
 
 
 def write_json(path, doc):
@@ -595,8 +656,9 @@ def describe(res):
     """Plain lines for a person."""
     when = datetime.datetime.strptime(res["now"], "%Y-%m-%d %H:%M:%S")
     bars = "5-minute" if res["interval"] == "5m" else "1-minute"
-    head = "%s  %s %s ET  %s on %s bars (Yahoo, free, can lag)" % (
-        res["symbol"], when.strftime("%a %Y-%m-%d"), when.strftime("%H:%M"), setup_name(res), bars)
+    src = "Yahoo" if res.get("source", "yahoo") != "alpaca" else "Alpaca %s feed" % (res.get("feed") or "")
+    head = "%s  %s %s ET  %s on %s bars (%s, free, can lag)" % (
+        res["symbol"], when.strftime("%a %Y-%m-%d"), when.strftime("%H:%M"), setup_name(res), bars, src.replace("  ", " "))
     if res.get("data_time") and res["data_time"] <= res["now"] and res["data_time"][:10] == res["date"]:
         head += ", data to %s" % res["data_time"][11:]
     out = [head]
@@ -790,6 +852,7 @@ def _opts(a, cfg):
         raise EntryError("--min-volume-x must be above 0")
     if a.level is not None and a.level <= 0:
         raise EntryError("--level must be a price above 0")
+    a.data = make_data(getattr(a, "source", None), cfg)      # Alpaca next to Yahoo; read by _load and watch
     return {"setup": a.setup, "or_minutes": a.or_minutes, "interval": a.interval, "level": a.level,
             "min_volume_x": a.min_volume_x, "cfg": cfg}
 
@@ -798,10 +861,11 @@ def _load(a, sym, now):
     """(chart, now). An offline file without --now is read as of its own time."""
     real_today = to_eastern(utc_now()).date()
     if a.offline and now is None:
-        ch = get_chart(sym, a.interval, offline=a.offline)
+        ch = get_chart(sym, a.interval, offline=a.offline, data=getattr(a, "data", None))
         return ch, (utc_of(ch["data_time"]) if ch.get("data_time") else utc_now())
     now = now or utc_now()
-    return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today), now
+    return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today,
+                     data=getattr(a, "data", None)), now
 
 
 def cmd_check(a):
@@ -839,7 +903,8 @@ def cmd_watch(a):
     real_today = to_eastern(utc_now()).date()
 
     def provider(now):
-        return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today)
+        return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today,
+                         data=getattr(a, "data", None))
 
     until = None
     if a.until:
@@ -923,7 +988,10 @@ def main(argv=None):
         p.add_argument("--min-volume-x", type=float, help="trigger bar volume vs the range bars' average")
         p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="v2: buy only")
         p.add_argument("--now", help='pretend it is this New York time, e.g. "2026-10-19 10:15"')
-        p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON (.json/.json.gz) or a folder")
+        p.add_argument("--offline", metavar="PATH",
+                       help="saved Yahoo chart or Alpaca bars JSON (.json/.json.gz) or a folder")
+        p.add_argument("--source", choices=["auto", "alpaca", "yahoo"],
+                       help="where the bars come from (default: config data.source, else auto)")
         p.add_argument("--config", default="trader/config.json")
 
     p = sub.add_parser("check", help="the setup's status right now")
