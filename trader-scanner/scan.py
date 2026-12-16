@@ -141,8 +141,10 @@ class ScanError(Exception):
 
 
 ALPACA_BATCH = {"1d": 100, "5m": 50}   # symbols per Alpaca bars request (the module pages the bars)
-IEX_VOLUME_SHARE = 0.025               # rough share of US volume that trades on IEX: an estimate to calibrate
-                                       # with `trader-data compare` once real Alpaca data is available
+IEX_VOLUME_SHARE = 0.025               # a deliberately low cut of IEX's share of consolidated daily volume.
+                                       # Measured 2026-12-16 (36 symbols, ~60 days, 2,311 daily bars, Alpaca iex
+                                       # against Yahoo): median 4.2%, p10 2.6%; near the 1M floor p10 is 3.1%
+                                       # to 3.3%. 2.5% keeps over 90% of the stocks that really trade 1M.
 DAILY_MIN_VOLUME = 1000000
 
 
@@ -1040,8 +1042,8 @@ def cmd_daily(a):
         if src == "alpaca" and feed == "iex":
             min_volume = int(DAILY_MIN_VOLUME * IEX_VOLUME_SHARE)
             progress(a, "IEX volume is a fraction of the whole market's: the default volume floor is %s "
-                        "shares here (about %d%% of %s). Set --min-volume to choose your own."
-                     % ("{:,}".format(min_volume), round(IEX_VOLUME_SHARE * 100), "{:,}".format(DAILY_MIN_VOLUME)))
+                        "shares here (%.1f%% of %s). Set --min-volume to choose your own."
+                     % ("{:,}".format(min_volume), IEX_VOLUME_SHARE * 100, "{:,}".format(DAILY_MIN_VOLUME)))
     a.min_volume = min_volume
     hits, counts, last_date = scan_daily(data, symbols, now, a.min_price, a.min_volume)
     nfailed = len(symbols) - counts["fetched"]

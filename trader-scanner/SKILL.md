@@ -147,8 +147,12 @@ are in the calendar.
   and thin stocks miss 5-minute bars (a chart with a missing bar is dropped as
   unusable, so the orb scan finds fewer usable charts than on Yahoo). When you
   do not pass `--min-volume`, the daily floor on the iex feed is 25,000 shares
-  (2.5% of 1,000,000, a rough estimate of IEX's share; check it against real
-  data with `trader-data compare` and set your own number). Say this when the
+  (2.5% of 1,000,000). Measured on 2026-12-16 over 36 symbols and about 60
+  days, IEX's daily volume is a median 4.2% of the whole market's (10th
+  percentile 2.6%; 3.1% to 3.3% for stocks near 1,000,000 shares), so 2.5% is a
+  deliberately low cut that keeps most stocks that really trade 1,000,000.
+  Large caps such as TSLA are lower (about 2%) but far above the floor. Set
+  your own number with `--min-volume` if you want a different cut. Say this when the
   numbers look small. Offline Alpaca files (`{"bars": {"TSLA": [...]}}`) work
   with `--offline`.
 - Yahoo's chart and spark endpoints are free, unofficial and can lag. Bars are
