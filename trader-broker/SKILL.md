@@ -4,7 +4,8 @@ description: >-
   Order Executor. Sends approved orders to your broker, paper trading by
   default, never without your yes. Shows each order as a plain ticket (a
   bracket shows its stop-loss, take-profit and the max loss at the stop)
-  plus the exact JSON for Alpaca's place_stock_order, records your yes word
+  plus the exact JSON for Alpaca's place_stock_order (or, with Interactive
+  Brokers, the instructions to draft there), records your yes word
   for word, then Claude's own Allow once / Deny card asks again. Builds the
   sell ticket that closes a day trade by your flat-by time, records fills,
   and logs each trade's max loss so trader-risk can hold the daily limit.
@@ -126,14 +127,45 @@ end at the close: one more reason to be flat by then.
 
 ## Setup B: Interactive Brokers (connector in Claude's directory)
 
-Interactive Brokers publishes a verified connector: claude.ai/directory/interactive-brokers
+Interactive Brokers publishes a verified connector: claude.com/connectors/interactive-brokers
 (connector URL `https://api.ibkr.com/v1/api/mcp`). Add it from Customize >
 Connectors > Browse connectors and sign in to IBKR there, not in the chat.
 Its listing says Claude can draft trade instructions that are sent to the
 user's IBKR account for their review and approval, and that Claude never
 submits orders directly to the market. So with IBKR the final yes happens in
-IBKR as well. Set `"broker": "ibkr"` in `trader/config.json`. Set its tools
-that draft orders to Needs approval too.
+IBKR as well. Set `"broker": "ibkr"` in `trader/config.json`. Set any of its
+tools that draft orders to Needs approval too.
+
+What is known and what is not (listing read on 2026-12-15, not tested with an
+account): the listing names ten tools, `get_account_balances`,
+`get_account_positions`, `get_account_summary`, `get_order_instructions`,
+`get_orders`, `get_portfolio_allocation`, `get_price_history`,
+`get_price_snapshot`, `get_trades`, `search_contracts`. The only one that is
+about orders is `get_order_instructions`; the listing does not say it is the
+drafting tool, and it says nothing about bracket orders, stop-loss,
+take-profit or paper accounts. There is no cancel tool. So:
+
+- Check the tool list in the connector once, and use whichever tool it
+  actually offers for drafting. Never invent a tool name.
+- A bracket is one draft only if the user has confirmed their connector takes
+  one: `"ibkr": {"bracket": true}` in `trader/config.json`. Until then the
+  ticket shows three drafts: the entry now, then the stop-loss and the
+  take-profit as two separate drafts after the fill. **They do not cancel each
+  other.** When one fills, the user cancels the other in IBKR at once, and until
+  the stop is approved there the position has no protection. Say this every time.
+- `trader-risk` applies the same rules for both brokers, with IBKR format
+  checks on top: whole-share `qty` (no notional), time in force `day` or `gtc`,
+  no trailing stop. These are cautious choices for a connector that only
+  drafts, not IBKR facts.
+
+## Switching broker
+
+The broker is part of each order's fingerprint, and trader-risk records which
+broker it checked. Change `"broker"` and every earlier PASS stops matching: the
+ticket says "the risk check was for Alpaca and the config now says Interactive
+Brokers; run check.py again". Run `/trader-risk` again. An Alpaca fingerprint is
+exactly what it was before IBKR support, so nothing already checked changes for
+Alpaca users. Each decision in `trader/state/broker.json` records its broker.
 
 ## Steps: the entry
 
@@ -153,12 +185,45 @@ that draft orders to Needs approval too.
    with `--note`. A failed order is not retried without a new check and a new yes.
    The log keeps the entry's max loss for trader-risk's daily limit.
 
+### The entry with IBKR (broker "ibkr")
+
+Steps 1 to 3 are the same. Then:
+
+4. After "Recorded your yes", `approve` prints the draft instruction(s).
+   Give the connector **only step 1** (the entry), word for word. IBKR shows it
+   to the user, who approves it inside IBKR. That approval is the final gate
+   instead of Claude's Allow once card.
+5. `ticket.py result --index N --status placed|denied|failed`, with the fill
+   from `get_orders` or `get_trades` (read only).
+6. When the entry has filled, and only then, draft the stop-loss and the
+   take-profit (steps 2 and 3, or nothing more if the bracket was one draft).
+   Each one is shown to the user and approved in IBKR.
+
+Example ticket for IBKR (no bracket confirmed):
+
+```
+ORDER 1 of 1, PAPER account, Interactive Brokers
+  BUY 8 TSLA, market, good for today
+  stop-loss 358.32
+  take-profit 370.04
+  max loss about $46.88 if the stop fills at 358.32 (it can fill worse in a fast market)
+  READY: trader-risk PASS, waiting for your yes
+  Claude drafts this with the Interactive Brokers connector. ... The instructions, in order:
+    1. Buy 8 shares of TSLA at market, good for the day.
+    2. Sell 8 shares of TSLA at a stop of $358.32, good for the day. (after the entry fills)
+    3. Sell 8 shares of TSLA at a limit of $370.04, good for the day. (after the entry fills)
+```
+
 ## Steps: while it is open, and out by the close
 
 - trader-alerts watches the stop, the target and the flat-by time
   (`alerts.py add --from-plan`). The bracket's own orders do the stopping.
 - When the stop-loss or the take-profit fills, record it:
   `ticket.py fill --symbol TSLA --side sell --qty 8 --price 358.32`.
+- With IBKR, close by the same route: `get_account_positions` for the shares
+  held, `ticket.py flatten`, `/trader-risk`, the user's yes, then `get_orders`
+  to find the open stop-loss and take-profit. The connector cannot cancel, so
+  the user cancels them in IBKR before approving the sell there.
 - By `flat_by` (15:55 New York), anything still open gets closed:
   1. Ask Alpaca how many shares are held: `get_open_position` (read only).
   2. `ticket.py flatten --symbol TSLA --qty 8` writes a market sell for those

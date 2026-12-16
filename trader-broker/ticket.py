@@ -59,6 +59,18 @@ class TicketError(Exception):
     pass
 
 
+BROKERS = ("alpaca", "ibkr")
+BROKER_NAMES = {"alpaca": "Alpaca", "ibkr": "Interactive Brokers"}
+
+
+def broker_of(cfg):
+    """'alpaca' (the default) or 'ibkr', from the config's "broker"."""
+    b = str((cfg or {}).get("broker") or "alpaca").strip().lower()
+    if b not in BROKERS:
+        raise TicketError("broker must be alpaca or ibkr, not %r" % (cfg or {}).get("broker"))
+    return b
+
+
 # ---------------------------------------------------------------- time (New York, no tz files)
 
 def _nth_sunday(year, month, n):
@@ -142,9 +154,13 @@ def rec_day(rec):
 
 # ---------------------------------------------------------------- the order
 
-def fingerprint(order):
-    """Same function as trader-risk/check.py: identifies the exact order."""
+def fingerprint(order, broker="alpaca"):
+    """Same function as trader-risk/check.py: identifies the exact order at a broker. An Alpaca
+    fingerprint is what it always was; another broker is part of the hash, so a PASS for one broker
+    never matches an order for the other."""
     core = {k: order[k] for k in ALPACA_FIELDS if k in order and order[k] is not None}
+    if broker != "alpaca":
+        core["_broker"] = broker
     blob = json.dumps(core, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
@@ -312,21 +328,25 @@ def latest(state, fp, today):
     return found
 
 
-def risk_verdict(risk, fp, today):
+def risk_verdict(risk, fp, today, broker="alpaca"):
     if not risk:
         return None, "trader-risk has not checked these orders (run check.py)"
     if risk.get("date") != today:
         return None, "the risk check is from %s, not today; run check.py again" % risk.get("date")
+    checked_for = str(risk.get("broker") or "alpaca")
+    if checked_for != broker:
+        return None, ("the risk check was for %s and the config now says %s; run check.py again"
+                      % (BROKER_NAMES.get(checked_for, checked_for), BROKER_NAMES.get(broker, broker)))
     for r in risk.get("results", []):
         if r.get("fingerprint") == fp:
             return r, None
     return None, "this exact order was not in the last risk check (it changed or is new); run check.py again"
 
 
-def status_of(order, risk, state, today):
+def status_of(order, risk, state, today, broker="alpaca"):
     """(ready, label, risk_result)"""
-    fp = fingerprint(order)
-    rv, why = risk_verdict(risk, fp, today)
+    fp = fingerprint(order, broker)
+    rv, why = risk_verdict(risk, fp, today, broker)
     if rv is None:
         return False, "NOT READY: " + why, None
     if rv.get("verdict") != "PASS":
@@ -335,7 +355,8 @@ def status_of(order, risk, state, today):
     if rec:
         st = rec.get("status")
         if st == "approved":
-            return False, "APPROVED by you at %s, waiting for the place_stock_order call" % rec.get("at"), rv
+            waiting = "the place_stock_order call" if broker == "alpaca" else "the IBKR draft"
+            return False, "APPROVED by you at %s, waiting for %s" % (rec.get("at"), waiting), rv
         return False, "DONE: %s at %s" % (st, rec.get("at")), rv
     return True, "READY: trader-risk PASS, waiting for your yes", rv
 
@@ -349,12 +370,72 @@ def kind_of(order, rv):
 
 # ---------------------------------------------------------------- rendering
 
+def _how(order):
+    typ = str(order.get("type", "market"))
+    if typ == "limit":
+        return "at a limit of %s" % _money(order.get("limit_price"))
+    if typ == "stop":
+        return "at a stop of %s" % _money(order.get("stop_price"))
+    if typ == "stop_limit":
+        return "at a stop of %s with a limit of %s" % (_money(order.get("stop_price")), _money(order.get("limit_price")))
+    return "at market"
+
+
+def _tif_words(order):
+    return {"day": "good for the day", "gtc": "good until canceled"}.get(
+        str(order.get("time_in_force", "day")), str(order.get("time_in_force")))
+
+
+def ibkr_bracket_ok(cfg):
+    """True only when the user has confirmed their IBKR connector drafts a bracket: "ibkr": {"bracket": true}."""
+    ib = (cfg or {}).get("ibkr")
+    return isinstance(ib, dict) and ib.get("bracket") is True
+
+
+def ibkr_drafts(order, cfg):
+    """The instruction(s) Claude gives the IBKR connector, in plain English like the connector's own
+    example ("Buy 100 shares of AAPL at a limit of $200"). -> list of {"step", "text", "when"}.
+    A bracket is one draft only if the config says the connector takes one; otherwise it is the entry,
+    then the stop and the target as two separate drafts after the fill (never sent by this pack)."""
+    side = str(order.get("side", "")).capitalize()
+    sym = order.get("symbol", "?")
+    q = _str_num(order.get("qty"))
+    unit = "share" if q == "1" else "shares"
+    entry = "%s %s %s of %s %s, %s" % (side, q, unit, sym, _how(order), _tif_words(order))
+    if not is_bracket(order):
+        return [{"step": 1, "text": entry + ".", "when": "now"}]
+    stop, limit = order.get("stop_loss_stop_price"), order.get("stop_loss_limit_price")
+    tp = order.get("take_profit_limit_price")
+    exit_side = "Sell" if str(order.get("side", "")).lower() == "buy" else "Buy"
+    if ibkr_bracket_ok(cfg):
+        legs = []
+        if stop is not None:
+            legs.append("a stop-loss at %s%s" % (_money(stop), (" (limit %s)" % _money(limit)) if limit is not None else ""))
+        if tp is not None:
+            legs.append("a take-profit at %s" % _money(tp))
+        return [{"step": 1, "text": "%s, with %s (one bracket: when one exit fills, the other is canceled)."
+                 % (entry, " and ".join(legs)), "when": "now"}]
+    out = [{"step": 1, "text": entry + ".", "when": "now"}]
+    n = 2
+    if stop is not None:
+        what = "stop of %s" % _money(stop) + ((" with a limit of %s" % _money(limit)) if limit is not None else "")
+        out.append({"step": n, "text": "%s %s %s of %s at a %s, %s." % (exit_side, q, unit, sym, what,
+                                                                          _tif_words(order)),
+                    "when": "after the entry fills"})
+        n += 1
+    if tp is not None:
+        out.append({"step": n, "text": "%s %s %s of %s at a limit of %s, %s." % (exit_side, q, unit, sym,
+                                                                                  _money(tp), _tif_words(order)),
+                    "when": "after the entry fills"})
+    return out
+
+
 def render(order, idx, total, cfg, risk, state, today):
-    ready, label, rv = status_of(order, risk, state, today)
-    broker = str(cfg.get("broker", "alpaca")).lower()
+    broker = broker_of(cfg)
+    ready, label, rv = status_of(order, risk, state, today, broker)
     paper = cfg.get("paper", True)
     acct = "PAPER account" if paper else "LIVE ACCOUNT, REAL MONEY"
-    lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, "Interactive Brokers" if broker == "ibkr" else "Alpaca")]
+    lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, BROKER_NAMES[broker])]
     for part in plain_parts(order):
         lines.append("  " + part)
     if order.get("why"):
@@ -363,8 +444,16 @@ def render(order, idx, total, cfg, risk, state, today):
     for w in (rv or {}).get("warnings", []):
         lines.append("  note: " + w)
     if broker == "ibkr":
-        lines.append("  Claude drafts this with the Interactive Brokers connector. IBKR sends it to your")
-        lines.append("  IBKR account, and it only goes to the market after you approve it there.")
+        drafts = ibkr_drafts(order, cfg)
+        lines.append("  Claude drafts this with the Interactive Brokers connector. IBKR sends it to your IBKR")
+        lines.append("  account, and it only goes to the market after you approve it there. The instruction%s:"
+                     % ("" if len(drafts) == 1 else "s, in order"))
+        for d in drafts:
+            lines.append("    %d. %s%s" % (d["step"], d["text"], "" if d["when"] == "now" else " (%s)" % d["when"]))
+        if is_bracket(order) and len(drafts) > 1:
+            lines.append("  This connector is not confirmed to take a bracket, so the stop and the target are")
+            lines.append("  separate drafts. They do NOT cancel each other: when one fills, cancel the other in")
+            lines.append("  IBKR at once, and until the stop is in place the position has no protection.")
     else:
         lines.append("  Claude will call place_stock_order with exactly:")
         for l in json.dumps(tool_input(order), indent=2).splitlines():
@@ -380,13 +469,20 @@ def render(order, idx, total, cfg, risk, state, today):
 
 
 def ticket_json(order, idx, cfg, risk, state, today):
-    ready, label, rv = status_of(order, risk, state, today)
+    broker = broker_of(cfg)
+    ready, label, rv = status_of(order, risk, state, today, broker)
     loss, stop = max_loss(order)
-    return {"index": idx, "ready": ready, "status": label, "plain": plain(order),
-            "fingerprint": fingerprint(order), "paper": bool(cfg.get("paper", True)),
-            "broker": cfg.get("broker", "alpaca"), "tool": "place_stock_order",
-            "tool_input": tool_input(order), "why": order.get("why", ""),
-            "bracket": is_bracket(order), "max_loss": loss, "stop": stop}
+    doc = {"index": idx, "ready": ready, "status": label, "plain": plain(order),
+           "fingerprint": fingerprint(order, broker), "paper": bool(cfg.get("paper", True)),
+           "broker": broker, "why": order.get("why", ""),
+           "bracket": is_bracket(order), "max_loss": loss, "stop": stop}
+    if broker == "ibkr":
+        doc.update(tool=None, tool_input=None, drafts=ibkr_drafts(order, cfg),
+                   note="the IBKR connector only drafts; its listing shows get_order_instructions as the only "
+                        "order-related tool, unconfirmed as the drafting tool")
+    else:
+        doc.update(tool="place_stock_order", tool_input=tool_input(order))
+    return doc
 
 
 # ---------------------------------------------------------------- fills -> portfolio
@@ -500,7 +596,8 @@ def cmd_show(a):
 def cmd_approve(a):
     orders, cfg, risk, state, today, now = _load(a)
     order = _pick(orders, a.index)
-    ready, label, rv = status_of(order, risk, state, today)
+    broker = broker_of(cfg)
+    ready, label, rv = status_of(order, risk, state, today, broker)
     if not ready:
         raise TicketError("order %d is not ready: %s" % (a.index, label))
     ok, why = parse_yes(a.reply, order, [o.get("symbol", "") for o in orders])
@@ -508,16 +605,20 @@ def cmd_approve(a):
         print("Not recorded: %s. Ask the user again with the ticket for order %d." % (why, a.index))
         return 1
     loss, stop = max_loss(order)
-    rec = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fingerprint(order),
+    rec = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fingerprint(order, broker),
            "symbol": str(order.get("symbol", "")).upper(), "side": order.get("side"),
            "qty": order.get("qty"), "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
            "plain": plain(order), "status": "approved", "reply": a.reply,
-           "paper": bool(cfg.get("paper", True)), "broker": cfg.get("broker", "alpaca")}
+           "paper": bool(cfg.get("paper", True)), "broker": broker}
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
     print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
-    if str(cfg.get("broker", "alpaca")).lower() == "ibkr":
-        print("Now draft it with the Interactive Brokers connector; approve it in your IBKR account.")
+    if broker == "ibkr":
+        print("Now give the Interactive Brokers connector exactly this instruction, then approve it in IBKR:")
+        for d in ibkr_drafts(order, cfg):
+            print("  %d. %s%s" % (d["step"], d["text"], "" if d["when"] == "now" else " (%s)" % d["when"]))
+        print("Draft only step 1 now; later steps need their own check of the fill and your approval in IBKR. "
+              "Then: ticket.py result --index %d --status placed|denied|failed" % a.index)
     else:
         print("Now call place_stock_order with exactly:")
         print(json.dumps(tool_input(order), indent=2))
@@ -529,9 +630,10 @@ def cmd_approve(a):
 def cmd_decline(a):
     orders, cfg, risk, state, today, now = _load(a)
     order = _pick(orders, a.index)
-    rec = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fingerprint(order),
+    broker = broker_of(cfg)
+    rec = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fingerprint(order, broker),
            "symbol": str(order.get("symbol", "")).upper(), "side": order.get("side"),
-           "plain": plain(order), "status": "declined", "reply": a.reply or "no"}
+           "plain": plain(order), "status": "declined", "reply": a.reply or "no", "broker": broker}
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
     print("Recorded: you said no to order %d (%s). Nothing was sent." % (a.index, plain(order)))
@@ -541,12 +643,13 @@ def cmd_decline(a):
 def cmd_result(a):
     orders, cfg, risk, state, today, now = _load(a)
     order = _pick(orders, a.index)
-    fp = fingerprint(order)
+    broker = broker_of(cfg)
+    fp = fingerprint(order, broker)
     rec = latest(state, fp, today)
     if not rec or rec.get("status") != "approved":
         raise TicketError("order %d has no yes recorded today; a result can only follow an approval" % a.index)
     new = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fp, "symbol": rec["symbol"],
-           "side": rec["side"], "plain": rec["plain"], "status": a.status}
+           "side": rec["side"], "plain": rec["plain"], "status": a.status, "broker": broker}
     for k in ("qty", "kind", "max_loss", "stop"):
         if rec.get(k) is not None:
             new[k] = rec[k]
@@ -587,7 +690,8 @@ def cmd_flatten(a):
     cfg = read_json(a.config, "config", required=False) or {}
     sym = a.symbol.strip().upper()
     now, today = _clock(a)
-    source = "the broker, get_open_position"
+    broker = broker_of(cfg)
+    source = "the broker, " + ("get_account_positions" if broker == "ibkr" else "get_open_position")
     if a.qty is not None:
         qty = _f(a.qty)
         if qty is None or qty <= 0:
@@ -609,7 +713,7 @@ def cmd_flatten(a):
     old = read_json(a.orders, "orders", required=False)
     replaced = len(old.get("orders", [])) if isinstance(old, dict) else 0
     doc = {"created_by": "trader-broker", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "proposed",
-           "paper": bool(cfg.get("paper", True)),
+           "paper": bool(cfg.get("paper", True)), "broker": broker,
            "note": "Flatten ticket. Nothing is placed until trader-risk passes it and you say yes in the chat.",
            "source": "ticket.py flatten %s on %s" % (sym, today), "orders": [order]}
     write_json(a.orders, doc)
@@ -617,14 +721,20 @@ def cmd_flatten(a):
     print("Wrote it to %s%s." % (a.orders, (" (it replaced %d earlier proposal%s)"
                                              % (replaced, "" if replaced == 1 else "s")) if replaced else ""))
     if a.qty is None:
-        print("The qty comes from %s. Check it against get_open_position %s before you say yes." % (source, sym))
+        check = "get_account_positions" if broker == "ibkr" else "get_open_position %s" % sym
+        print("The qty comes from %s. Check it against %s before you say yes." % (source, check))
     print("Next:")
     print("  1. trader-risk: check.py. A sell that only closes what you hold is never blocked by the daily")
     print("     limits or the entry window.")
     print("  2. ticket.py show, then the user's yes for this one order.")
-    print("  3. If the bracket's stop-loss and take-profit are still open, Alpaca holds these shares for them")
-    print("     and rejects a new sell. Cancel them first: get_orders (status open, nested true), then")
-    print("     cancel_order_by_id for each open leg (Needs approval). Then place_stock_order with the ticket.")
+    if broker == "ibkr":
+        print("  3. First see which stop-loss or take-profit orders are still open: get_orders. The connector only")
+        print("     drafts, so cancel those in IBKR yourself before the sell is approved there, or the shares are")
+        print("     held for them. Then draft the sell with the ticket and approve it in IBKR.")
+    else:
+        print("  3. If the bracket's stop-loss and take-profit are still open, Alpaca holds these shares for them")
+        print("     and rejects a new sell. Cancel them first: get_orders (status open, nested true), then")
+        print("     cancel_order_by_id for each open leg (Needs approval). Then place_stock_order with the ticket.")
     return 0
 
 

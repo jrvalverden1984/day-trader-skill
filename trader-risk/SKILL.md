@@ -116,6 +116,11 @@ not at the broker, a price too old to use, an early close today.
 4. If the order changes in any way, run the check again. trader-broker matches
    each order to its verdict by fingerprint, so an edited order is not ready
    until it passes again, and a verdict from yesterday does not count today.
+   The broker (`"broker": "alpaca"` or `"ibkr"` in the config) is part of the
+   fingerprint and of `risk.json`: after you switch broker, run the check again.
+   With `"ibkr"` the format check also wants a whole-share `qty` (no notional),
+   time in force `day` or `gtc` and no trailing stop, because the IBKR connector
+   only drafts instructions. Every other rule is the same for both brokers.
 
 ## Example: the reel
 

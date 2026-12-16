@@ -303,5 +303,162 @@ class Flow(unittest.TestCase):
         self.assertNotIn("Traceback", err)
 
 
+class TwoBrokers(unittest.TestCase):
+    """One order, two brokers: Alpaca's ticket is unchanged, IBKR gets drafts; a PASS never crosses over."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.orders = os.path.join(self.d, "orders.json")
+        shutil.copy(ORDERS_PATH, self.orders)
+        self.cfg = os.path.join(self.d, "config.json")
+        self.risk = os.path.join(self.d, "state", "risk.json")
+        self.state = os.path.join(self.d, "state", "broker.json")
+        self.pf = os.path.join(self.d, "portfolio.json")
+        self.none = os.path.join(self.d, "none")
+        self.set_cfg()
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def set_cfg(self, **over):
+        with open(CFG_PATH) as fh:
+            c = json.load(fh)
+        c.update(over)
+        with open(self.cfg, "w") as fh:
+            json.dump(c, fh)
+
+    def args(self, *extra):
+        return list(extra) + ["--orders", self.orders, "--config", self.cfg, "--risk", self.risk,
+                              "--state", self.state, "--now", NOW]
+
+    def run_risk(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = check.main(["--orders", self.orders, "--config", self.cfg, "--portfolio", self.pf,
+                               "--prices", self.none, "--state", self.state, "--now", NOW, "--out", self.risk])
+        return code, out.getvalue()
+
+    def risk_doc(self):
+        with open(self.risk) as fh:
+            return json.load(fh)
+
+    def test_alpaca_fingerprint_is_what_it_always_was(self):
+        o = tsla()
+        self.assertEqual(ticket.fingerprint(o), ticket.fingerprint(o, "alpaca"))
+        self.assertEqual(ticket.fingerprint(o), check.fingerprint(o))
+        self.assertEqual(ticket.fingerprint(o, "ibkr"), check.fingerprint(o, "ibkr"))
+        self.assertNotEqual(ticket.fingerprint(o, "ibkr"), ticket.fingerprint(o, "alpaca"))
+
+    def test_the_risk_check_records_its_broker(self):
+        self.run_risk()
+        self.assertEqual(self.risk_doc()["broker"], "alpaca")
+        self.set_cfg(broker="ibkr")
+        self.run_risk()
+        self.assertEqual(self.risk_doc()["broker"], "ibkr")
+
+    def test_alpaca_ticket_is_unchanged(self):
+        self.run_risk()
+        code, text, _ = run(self.args("show", "--index", "1", "--json"))
+        t = json.loads(text)
+        self.assertEqual((code, t["broker"], t["tool"], t["tool_input"]), (0, "alpaca", "place_stock_order", TSLA_CALL))
+
+    def test_ibkr_ticket_has_drafts_and_no_alpaca_tool(self):
+        self.set_cfg(broker="ibkr")
+        self.run_risk()
+        code, text, _ = run(self.args("show", "--index", "1", "--json"))
+        t = json.loads(text)
+        self.assertEqual((code, t["ready"], t["broker"], t["tool"], t["tool_input"]), (0, True, "ibkr", None, None))
+        self.assertEqual([d["when"] for d in t["drafts"]], ["now", "after the entry fills", "after the entry fills"])
+        self.assertEqual(t["drafts"][0]["text"], "Buy 8 shares of TSLA at market, good for the day.")
+        self.assertIn("stop of $358.32", t["drafts"][1]["text"])
+        self.assertIn("limit of $370.04", t["drafts"][2]["text"])
+
+    def test_without_a_confirmed_bracket_the_ticket_warns_the_exits_do_not_cancel_each_other(self):
+        self.set_cfg(broker="ibkr")
+        self.run_risk()
+        code, text, _ = run(self.args("show", "--index", "1"))
+        self.assertIn("do NOT cancel each other", text)
+
+    def test_a_confirmed_bracket_is_one_draft(self):
+        self.set_cfg(broker="ibkr", ibkr={"bracket": True})
+        self.run_risk()
+        code, text, _ = run(self.args("show", "--index", "1", "--json"))
+        drafts = json.loads(text)["drafts"]
+        self.assertEqual(len(drafts), 1)
+        self.assertIn("stop-loss at $358.32", drafts[0]["text"])
+        self.assertIn("take-profit at $370.04", drafts[0]["text"])
+
+    def test_a_pass_for_one_broker_is_not_ready_for_the_other(self):
+        self.run_risk()                                  # PASS recorded for alpaca
+        self.set_cfg(broker="ibkr")                      # then the config changes
+        code, text, _ = run(self.args("show", "--index", "1"))
+        self.assertEqual(code, 1)
+        self.assertIn("NOT READY", text)
+        self.assertIn("risk check was for Alpaca", text)
+        code, _, err = run(self.args("approve", "--index", "1", "--reply", "yes"))
+        self.assertEqual(code, 1)
+        self.assertIn("not ready", err)
+        self.run_risk()                                  # a new check for IBKR makes it ready again
+        code, text, _ = run(self.args("show", "--index", "1"))
+        self.assertEqual(code, 0)
+
+    def test_the_log_records_the_broker_of_each_decision(self):
+        self.set_cfg(broker="ibkr")
+        self.run_risk()
+        run(self.args("approve", "--index", "1", "--reply", "yes"))
+        run(self.args("result", "--index", "1", "--status", "placed"))
+        with open(self.state) as fh:
+            recs = json.load(fh)["orders"]
+        self.assertEqual([r["broker"] for r in recs], ["ibkr", "ibkr"])
+
+    def test_approve_for_ibkr_prints_the_drafts_not_an_alpaca_call(self):
+        self.set_cfg(broker="ibkr")
+        self.run_risk()
+        code, text, _ = run(self.args("approve", "--index", "1", "--reply", "yes"))
+        self.assertEqual(code, 0)
+        self.assertIn("Buy 8 shares of TSLA", text)
+        self.assertNotIn("place_stock_order", text)
+
+    def test_ibkr_blocks_what_the_connector_path_does_not_draft(self):
+        self.set_cfg(broker="ibkr")
+        self.orders = os.path.join(self.d, "o2.json")
+        with open(self.orders, "w") as fh:
+            json.dump({"orders": [AAPL]}, fh)
+        code, out = self.run_risk()
+        self.assertEqual(code, 1)
+        self.assertIn("whole-share qty", out)
+        self.set_cfg(broker="alpaca")
+        code, out = self.run_risk()
+        self.assertNotIn("IBKR draft", out)
+
+    def test_flatten_for_ibkr_reads_ibkr_positions_and_cancels_by_hand(self):
+        self.set_cfg(broker="ibkr")
+        code, text, _ = run(["flatten", "--symbol", "TSLA", "--qty", "8", "--orders", self.orders,
+                             "--config", self.cfg, "--plan", self.none, "--portfolio", self.none, "--now", NOW])
+        self.assertEqual(code, 0)
+        self.assertIn("get_orders", text)
+        self.assertIn("cancel those in IBKR yourself", text)
+        self.assertNotIn("cancel_order_by_id", text)
+        with open(self.orders) as fh:
+            self.assertEqual(json.load(fh)["broker"], "ibkr")
+
+    def test_flatten_for_alpaca_is_unchanged(self):
+        code, text, _ = run(["flatten", "--symbol", "TSLA", "--qty", "8", "--orders", self.orders,
+                             "--config", self.cfg, "--plan", self.none, "--portfolio", self.none, "--now", NOW])
+        self.assertIn("cancel_order_by_id", text)
+
+    def test_an_unknown_broker_is_a_plain_error(self):
+        self.set_cfg(broker="robinhood")
+        code, _, err = run(self.args("show"))
+        self.assertEqual(code, 1)
+        self.assertIn("alpaca or ibkr", err)
+        out = io.StringIO()
+        with redirect_stderr(out), redirect_stdout(io.StringIO()):
+            code = check.main(["--orders", self.orders, "--config", self.cfg, "--portfolio", self.pf,
+                               "--prices", self.none, "--state", self.state, "--now", NOW, "--out", self.risk])
+        self.assertEqual(code, 1)
+        self.assertIn("alpaca or ibkr", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

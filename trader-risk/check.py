@@ -268,9 +268,24 @@ def read_json(path, what, required=True):
         raise RiskError("%s is not valid JSON: %s" % (path, e))
 
 
-def fingerprint(order):
-    """Same function in trader-broker/ticket.py: the exact order that was checked."""
+BROKERS = ("alpaca", "ibkr")
+
+
+def broker_of(cfg):
+    """'alpaca' (the default) or 'ibkr', from the config's "broker"."""
+    b = str((cfg or {}).get("broker") or "alpaca").strip().lower()
+    if b not in BROKERS:
+        raise RiskError("broker must be alpaca or ibkr, not %r" % (cfg or {}).get("broker"))
+    return b
+
+
+def fingerprint(order, broker="alpaca"):
+    """Same function in trader-broker/ticket.py: the exact order that was checked, at a given broker.
+    An Alpaca fingerprint is what it always was; any other broker is part of the hash, so a PASS for one
+    broker never matches an order for the other."""
     core = {k: order[k] for k in ALPACA_FIELDS if k in order and order[k] is not None}
+    if broker != "alpaca":
+        core["_broker"] = broker
     blob = json.dumps(core, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
@@ -377,6 +392,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
+    broker = broker_of(c)
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
     now_et = to_eastern(now_utc)
@@ -441,7 +457,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                 v = _f(o.get(k))
                 if v is None or v <= 0:
                     reasons.append("format: %s must be a positive number, got %r" % (k, o.get(k)))
-                elif not isinstance(o.get(k), str):
+                elif not isinstance(o.get(k), str) and broker == "alpaca":
                     warns.append("send %s as a string (\"%s\"), the way place_stock_order types it"
                                  % (k, o.get(k)))
         if typ not in TYPES:
@@ -450,6 +466,16 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             reasons.append("format: unknown time_in_force %r" % tif)
         if notional is not None and (typ != "market" or tif != "day"):
             reasons.append("format: a notional (dollar) order must be a market order with time_in_force day")
+        if broker == "ibkr":
+            # The IBKR connector only drafts instructions; this pack drafts whole-share day or gtc orders for it.
+            if notional is not None:
+                reasons.append("format: an IBKR draft needs a whole-share qty, not a notional (dollar) amount")
+            elif _f(qty) is not None and abs(_f(qty) - round(_f(qty))) > 1e-9:
+                reasons.append("format: an IBKR draft takes whole shares only, got qty %r" % qty)
+            if typ == "trailing_stop":
+                reasons.append("format: trailing_stop is not drafted for IBKR by this pack")
+            if tif not in ("day", "gtc"):
+                reasons.append("format: an IBKR draft needs time_in_force day or gtc, got %r" % tif)
         if typ in ("limit", "stop_limit") and o.get("limit_price") is None:
             reasons.append("format: a %s order needs a limit_price" % typ)
         if typ in ("stop", "stop_limit") and o.get("stop_price") is None:
@@ -687,7 +713,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             "value_usd": round(value, 2) if value is not None else None,
             "entry_ref": round(ref, 2) if ref else None, "entry_ref_from": ref_from,
             "stop": stop, "target": target, "risk_per_share": risk_ps, "max_loss": max_loss,
-            "reward_risk": rr, "fingerprint": fingerprint(o), "verdict": verdict,
+            "reward_risk": rr, "fingerprint": fingerprint(o, broker), "verdict": verdict,
             "reasons": reasons, "warnings": warns, "info": info,
         })
 
@@ -695,6 +721,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         "date": today,
         "now_new_york": now_et.strftime("%Y-%m-%d %H:%M"),
         "paper": bool(c.get("paper", True)),
+        "broker": broker,
         "results": results,
         "pass": sum(1 for r in results if r["verdict"] == "PASS"),
         "block": sum(1 for r in results if r["verdict"] == "BLOCK"),
@@ -733,7 +760,7 @@ def report(res):
     lines.append("")
     lines.append("%d passed, %d blocked at %s New York. Cash after the passed orders: %s (%s account)."
                  % (res["pass"], res["block"], res["now_new_york"], money(res["cash_after"]),
-                    "paper" if res["paper"] else "LIVE"))
+                    ("paper" if res["paper"] else "LIVE") + (", IBKR" if res.get("broker") == "ibkr" else "")))
     if res["block"]:
         lines.append("Blocked orders do not go to the broker. Fix the order or your rules, then check again.")
     else:
