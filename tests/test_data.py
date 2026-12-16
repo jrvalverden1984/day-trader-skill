@@ -923,6 +923,51 @@ class ScannerSkill(unittest.TestCase):
         data, errors = scan.load_offline(os.path.join(FIX, "trader-scanner", "daily-spark-2026-10-19.json"))
         self.assertEqual(scan.data_label(data), ("yahoo", None))
 
+    # Real Alpaca iex captures of 2026-10-19 (see the README in the fixtures folder): the same 234
+    # symbols as the Yahoo bundle wall5m-2026-10-19.json.gz, taken from Alpaca's bars endpoint.
+    REAL_5M = os.path.join(FIX, "trader-scanner", "alpaca-wall5m-2026-10-19.json.gz")
+    REAL_DAILY = os.path.join(FIX, "trader-scanner", "alpaca-daily-2026-10-19.json.gz")
+    YAHOO_DAILY = os.path.join(FIX, "trader-scanner", "daily-spark-2026-10-19.json")
+
+    def run_offline(self, argv):
+        code, out, err, net = self.run_scan(argv, lambda u: self.fail("offline files must not use the network"))
+        self.assertEqual((code, net.calls), (0, []), err)
+        return json.loads(out)
+
+    def test_real_iex_orb_scan_of_oct_19_drops_thin_stocks(self):
+        """Yahoo's bundle gives 231 usable, 95 candidates and 42 hits; iex misses bars of thin stocks."""
+        doc = self.run_offline(["orb", "--offline", self.REAL_5M, "--now", "2026-10-19 10:15", "--min-price", "0",
+                                "--json"])
+        self.assertEqual(doc["counts"], {"requested": 231, "fetched": 231, "unusable": 17, "illiquid": 0,
+                                         "scanned": 214, "candidates": 88, "confirmed": 88, "unconfirmed": 0,
+                                         "hits": 50})
+        tsla = [h for h in doc["hits"] if h["symbol"] == "TSLA"]
+        self.assertEqual([(h["price"], h["or_high"], h["or_low"]) for h in tsla], [(363.96, 362.13, 354.76)])
+
+    def test_real_iex_daily_scan_has_the_last_close_and_volume(self):
+        doc = self.run_offline(["daily", "--offline", self.REAL_DAILY, "--now", "2026-10-19 08:00",
+                                "--min-volume", "25000", "--json"])
+        self.assertEqual(doc["counts"], {"requested": 233, "fetched": 233, "illiquid": 11, "short": 0,
+                                         "scanned": 222, "hits": 71})
+        self.assertEqual(doc["as_of"], "2026-10-16 close")
+
+    def test_an_offline_alpaca_daily_series_carries_its_last_volume(self):
+        """Without it every symbol is taken as illiquid: the live path sets it, so must the offline one."""
+        data, errors = scan.load_offline(self.REAL_DAILY)
+        aapl = data["AAPL"]
+        self.assertEqual(aapl["meta"]["regularMarketVolume"], aapl["v"][-1])
+        self.assertGreater(aapl["meta"]["regularMarketVolume"], 0)
+
+    def test_real_iex_daily_hits_agree_with_yahoos_on_the_shared_symbols(self):
+        alp = self.run_offline(["daily", "--offline", self.REAL_DAILY, "--now", "2026-10-19 08:00",
+                                "--min-volume", "25000", "--json"])
+        yah = self.run_offline(["daily", "--offline", self.YAHOO_DAILY, "--now", "2026-10-19 08:00", "--json"])
+        mine = dict((h["symbol"], h["setups"]) for h in alp["hits"])
+        theirs = dict((h["symbol"], h["setups"]) for h in yah["hits"])
+        self.assertEqual(len(theirs), 7)
+        for sym, setups in theirs.items():
+            self.assertEqual(mine.get(sym), setups, sym)
+
 
 if __name__ == "__main__":
     unittest.main()

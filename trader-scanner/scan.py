@@ -431,9 +431,14 @@ def _absorb_alpaca(doc, name_hint, data, errors):
         sym = sym.upper().replace("-", ".")
         try:
             text = md.normalize_text(json.dumps({"bars": bars, "symbol": sym}), sym)
-            data[sym] = parse_chart(text, sym)
+            ser = parse_chart(text, sym)
         except (md.DataError, ScanError) as e:
             errors[sym] = str(e)
+            continue
+        meta = ser.setdefault("meta", {})
+        if ser.get("v") and meta.get("regularMarketVolume") is None:      # as alpaca_series does for live bars
+            meta["regularMarketVolume"] = ser["v"][-1]
+        data[sym] = ser
 
 
 def load_offline(path):
