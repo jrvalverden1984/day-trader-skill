@@ -643,22 +643,13 @@ class TimeMachineSkill(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import datetime
         import gzip
         cls.tm = load("trader-timemachine", "timemachine")
-        path = os.path.join(FIX, "trader-timemachine", "TSLA-60d5m.json.gz")
+        # Real Alpaca iex capture, as returned: 60 sessions of TSLA 5-minute bars, 2026-07-27 to 2026-10-19
+        # 10:45 ET. It still holds the pre-market and after-hours bars that iex sends (180 of 4,798).
+        path = os.path.join(FIX, "trader-timemachine", "alpaca-TSLA-60d5m.json.gz")
         with gzip.open(path, "rt", encoding="utf-8") as fh:
-            res = json.load(fh)["chart"]["result"][0]
-        q = res["indicators"]["quote"][0]
-        rows = []
-        for i, t in enumerate(res["timestamp"]):
-            vals = [q[k][i] for k in ("open", "high", "low", "close")]
-            if t % 300 or None in vals:
-                continue
-            rows.append({"t": datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                         "o": round(vals[0], 2), "h": round(vals[1], 2), "l": round(vals[2], 2),
-                         "c": round(vals[3], 2), "v": q["volume"][i] or 0})
-        cls.sixty = json.dumps({"bars": {"TSLA": rows}, "next_page_token": None})
+            cls.sixty = fh.read()
 
     def handler(self, url):
         if query_of(url).get("timeframe") == "1Day":
@@ -684,7 +675,24 @@ class TimeMachineSkill(unittest.TestCase):
         self.assertEqual((doc["source"], doc["feed"]), ("alpaca", "iex"))
         self.assertGreater(doc["mc"]["p_target"], 0.15)
         self.assertLess(doc["mc"]["p_target"], 0.45)
-        self.assertGreaterEqual(doc["mc"]["pool_sessions"], 40)
+        self.assertEqual((doc["mc"]["pool_sessions"], doc["mc"]["pool_from"], doc["mc"]["pool_to"]),
+                         (59, "2026-07-27", "2026-10-16"))     # pre-market and after-hours bars are left out
+
+    def test_real_iex_odds_match_yahoos_on_the_same_60_sessions(self):
+        """Measured: p_target 0.300 against 0.299, p_stop 0.246 against 0.2455, same 59 sessions."""
+        path = os.path.join(FIX, "trader-timemachine", "TSLA-60d5m.json.gz")
+        with without_keys():
+            code, out, err = self.run_tm(["--offline", path, "--json"])
+            self.assertEqual(code, 0, err)
+            yahoo = json.loads(out)["mc"]
+        with with_keys():
+            code, out, err = self.run_tm(["--source", "alpaca", "--json"])
+        self.assertEqual(code, 0, err)
+        alp = json.loads(out)["mc"]
+        self.assertEqual((alp["pool_sessions"], yahoo["pool_sessions"]), (59, 59))
+        for k in ("p_target", "p_stop", "p_green"):
+            self.assertAlmostEqual(alp[k], yahoo[k], delta=0.02, msg=k)
+        self.assertLess(abs(alp["median_close"] - yahoo["median_close"]), 0.5)
 
     def test_the_report_says_which_data_it_used(self):
         with with_keys():
@@ -710,7 +718,7 @@ class TimeMachineSkill(unittest.TestCase):
         self.assertEqual(code, 0, err)
         doc = json.loads(out)
         self.assertEqual(doc["source"], "offline")
-        self.assertGreaterEqual(doc["mc"]["pool_sessions"], 40)
+        self.assertEqual(doc["mc"]["pool_sessions"], 59)
 
 
 class AlertsSkill(unittest.TestCase):
