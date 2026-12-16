@@ -355,15 +355,16 @@ class YahooShape(unittest.TestCase):
         self.assertEqual(len(ch["bars"]), 16)
         self.assertEqual(ch["meta"]["source"], "alpaca")
 
-    def test_same_bars_as_the_yahoo_fixture_to_the_cent(self):
+    def test_real_iex_bars_line_up_with_the_yahoo_fixture(self):
+        """Real Alpaca iex capture against Yahoo's consolidated bars: same times, prices close, volume lower."""
         mine = entry.parse_chart(md.normalize_text(read(ALPACA_FILE), "TSLA", "5m"), "TSLA")["bars"]
         theirs = [b for b in entry.parse_chart(read(YAHOO_FILE), "TSLA")["bars"] if b["t"] % 300 == 0]
         self.assertEqual(len(mine), len(theirs))
         for a, b in zip(mine, theirs):
             self.assertEqual(a["t"], b["t"])
             for k in ("o", "h", "l", "c"):
-                self.assertAlmostEqual(a[k], b[k], delta=0.006)
-            self.assertEqual(a["v"], b["v"])
+                self.assertLess(abs(a[k] - b[k]) / b[k] * 100, 0.5, (k, a["t"]))
+            self.assertTrue(0 < a["v"] < b["v"], a["t"])      # IEX is one exchange
 
     def test_yahoo_text_passes_through_untouched(self):
         y = read(YAHOO_FILE)
@@ -516,7 +517,7 @@ class Cli(unittest.TestCase):
                                      "--yahoo-file", YAHOO_FILE, "--json"])
         rep = json.loads(out)
         self.assertEqual((code, rep["common"], rep["warn"]), (0, 16, False))
-        self.assertLess(rep["max_pct"], 0.01)
+        self.assertTrue(0 < rep["max_pct"] < 0.5, rep["max_pct"])     # real iex vs Yahoo: 0.2454 %
 
 
 class EntrySkill(unittest.TestCase):
@@ -538,11 +539,11 @@ class EntrySkill(unittest.TestCase):
             code, out, err, net = self.run_entry(
                 ["check", "TSLA", "--now", "2026-10-19 10:15", "--source", "alpaca", "--json"], self.fresh())
         res = json.loads(out)
-        self.assertEqual((code, res["status"], res["trigger"]["price"]), (0, "triggered", 364.18))
+        self.assertEqual((code, res["status"], res["trigger"]["price"]), (0, "triggered", 363.96))   # real iex bars; Yahoo's gave 364.18
         self.assertEqual((res["source"], res["feed"]), ("alpaca", "iex"))
         self.assertTrue(net.calls)
 
-    def test_offline_alpaca_file_gives_the_same_answer_as_the_yahoo_fixture(self):
+    def test_offline_alpaca_file_gives_a_close_answer_to_the_yahoo_fixture(self):
         out = []
         for path in (ALPACA_FILE, YAHOO_FILE):
             o, e = io.StringIO(), io.StringIO()
@@ -551,8 +552,9 @@ class EntrySkill(unittest.TestCase):
                 entry.main(["check", "TSLA", "--now", "2026-10-19 10:15", "--offline", path, "--json",
                             "--config", os.path.join(FIX, "nope.json")])
             out.append(json.loads(o.getvalue()))
-        self.assertEqual(out[0]["trigger"]["price"], out[1]["trigger"]["price"])
-        self.assertEqual(out[0]["opening_range"]["high"], out[1]["opening_range"]["high"])
+        for a, b in ((out[0]["trigger"]["price"], out[1]["trigger"]["price"]),
+                     (out[0]["opening_range"]["high"], out[1]["opening_range"]["high"])):
+            self.assertLess(abs(a - b) / b * 100, 0.5)
         self.assertEqual((out[0]["source"], out[1]["source"]), ("alpaca", "yahoo"))
 
     def test_stale_alpaca_data_never_triggers_an_entry(self):
@@ -610,7 +612,7 @@ class ExitSkill(unittest.TestCase):
         self.day = datetime.date(2026, 10, 19)
         self.now = self.exitp.parse_now("2026-10-19 10:50")
 
-    def test_atr_from_alpaca_bars_matches_yahoos(self):
+    def test_atr_from_alpaca_bars_is_close_to_yahoos(self):
         data = self.exitp.make_data(None, {})
         a = self.exitp.load_chart("TSLA", "5m", self.day, ALPACA_FILE, data)
         y = self.exitp.load_chart("TSLA", "5m", self.day, YAHOO_FILE, None)
@@ -618,7 +620,7 @@ class ExitSkill(unittest.TestCase):
         atr_a, n_a = self.exitp.atr_of(self.exitp.session_bars(a, self.day, "5m", None, self.now))
         atr_y, n_y = self.exitp.atr_of(self.exitp.session_bars(y, self.day, "5m", None, self.now))
         self.assertEqual(n_a, n_y)
-        self.assertAlmostEqual(atr_a, atr_y, delta=0.03)
+        self.assertLess(abs(atr_a - atr_y) / atr_y * 100, 10)     # real iex 1.879 against Yahoo 1.966 (4.4 %)
 
     def test_alpaca_source_without_keys_is_a_plain_error(self):
         out, err = io.StringIO(), io.StringIO()
