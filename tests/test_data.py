@@ -83,12 +83,17 @@ def query_of(url):
     return dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
 
 
+QUOTES_FILE = os.path.join(FIX, "trader-data", "alpaca-quotes-2026-10-19.json")
+
+
 def bars_handler(url):
+    """Alpaca's answer for the symbols and timeframe asked, from the real capture of 2026-10-19:
+    5-minute bars to 10:45 New York and daily bars to 2026-10-16, for TSLA AAPL AXP BAC GOOGL KO."""
     q = query_of(url)
-    if q.get("timeframe") == "1Day":
-        rows = [{"t": "2026-10-16T04:00:00Z", "o": 350.0, "h": 356.0, "l": 349.0, "c": 354.72, "v": 1000}]
-        return json.dumps({"bars": {"TSLA": rows}, "next_page_token": None})
-    return read(MULTI_FILE)
+    doc = load_json(QUOTES_FILE)["1Day" if q.get("timeframe") == "1Day" else "5Min"]
+    want = [s for s in q.get("symbols", "TSLA").split(",") if s]
+    doc["bars"] = dict((s, r) for s, r in doc["bars"].items() if s in want)
+    return json.dumps(doc)
 
 
 def with_keys():
@@ -422,7 +427,7 @@ class Fetch(unittest.TestCase):
                                                   lambda: "Y", NOW)
         meta = json.loads(text)["chart"]["result"][0]["meta"]
         self.assertEqual((src, note, meta["source"], meta["feed"]), ("alpaca", None, "alpaca", "iex"))
-        self.assertEqual(meta["previousClose"], 354.72)
+        self.assertEqual(meta["previousClose"], 354.65)      # iex's last daily close; the official one is 354.72
 
     def test_auto_falls_back_to_yahoo_when_alpaca_fails_and_says_so(self):
         with with_keys(), FakeNet(lambda u: http_error(403, '{"message":"nope"}')):
@@ -721,9 +726,37 @@ class AlertsSkill(unittest.TestCase):
             q, errors = alerts.get_quotes(["TSLA"], "alpaca", pause=0, data=data, now=NOW)
         self.assertEqual(errors, [])
         t = q["TSLA"]
-        self.assertEqual((t["source"], t["feed"], t["prev_close"]), ("alpaca", "iex", 354.72))
+        self.assertEqual((t["source"], t["feed"], t["prev_close"]), ("alpaca", "iex", 354.65))
         self.assertGreater(t["high"], t["low"])
         self.assertGreaterEqual(t["high"], t["price"])
+
+    def test_real_iex_quotes_for_six_symbols(self):
+        """The real capture of 2026-10-19 at 10:45: price, session range and previous close per symbol."""
+        mod, data = self.fresh()
+        syms = ["TSLA", "AAPL", "AXP", "BAC", "GOOGL", "KO"]
+        with with_keys(), FakeNet(bars_handler, mod) as net:
+            q, errors = alerts.get_quotes(syms, "alpaca", pause=0, data=data, now=NOW)
+        self.assertEqual(errors, [])
+        got = dict((s, (q[s]["price"], q[s]["high"], q[s]["low"], q[s]["prev_close"])) for s in syms)
+        self.assertEqual(got, {"TSLA": (365.78, 367.5, 354.76, 354.65), "AAPL": (343.87, 346.0, 340.13, 343.39),
+                               "AXP": (312.68, 312.945, 311.47, 313.62), "BAC": (51.1, 51.52, 51.02, 51.225),
+                               "GOOGL": (345.09, 346.23, 341.9, 340.625), "KO": (93.81, 93.985, 92.75, 93.86)})
+        self.assertEqual(set(q[s]["source"] for s in syms), {"alpaca"})
+        self.assertEqual(len(net.calls), 2 * len(syms))     # one 5-minute and one daily request per symbol
+
+    def test_real_iex_quotes_drive_a_pct_move_alert(self):
+        mod, data = self.fresh()
+        with with_keys(), FakeNet(bars_handler, mod):
+            q, errors = alerts.get_quotes(["TSLA", "GOOGL", "KO"], "alpaca", pause=0, data=data, now=NOW)
+        now = alerts.parse_now("2026-10-19 10:50")
+        status = alerts.market_status(now)
+        rules = [{"id": "tsla-3", "symbol": "TSLA", "type": "pct_move", "pct": 3},
+                 {"id": "googl-1", "symbol": "GOOGL", "type": "pct_move", "pct": 1, "direction": "up"},
+                 {"id": "ko-1", "symbol": "KO", "type": "pct_move", "pct": 1}]
+        rings, _ = alerts.evaluate(rules, q, status, {}, now)
+        self.assertEqual(sorted(r["id"] for r in rings), ["googl-1", "tsla-3"])      # KO moved -0.05%
+        tsla = [r for r in rings if r["id"] == "tsla-3"][0]
+        self.assertIn("TSLA moved +3.14% to $365.78 (from $354.65)", tsla["message"])
 
     def test_a_stale_quote_is_an_error_not_a_quote(self):
         mod, data = self.fresh()
@@ -797,8 +830,24 @@ class NewsSkill(unittest.TestCase):
             moves = news.collect_moves(news.Fetcher(), {"TSLA": None}, errors, self.data, NOW)
         self.assertEqual(errors, [])
         m = moves[0]
-        self.assertEqual((m["source"], m["feed"], m["prev_close"]), ("alpaca", "iex", 354.72))
+        self.assertEqual((m["source"], m["feed"], m["prev_close"]), ("alpaca", "iex", 354.65))
         self.assertIn("[Alpaca iex]", news.render_moves(moves)[0])
+
+    def test_real_iex_moves_for_three_symbols(self):
+        """Real capture of 2026-10-19 at 10:45: TSLA and GOOGL are moving, KO is not."""
+        errors = []
+        with with_keys(), FakeNet(bars_handler, self.mod):
+            moves = news.collect_moves(news.Fetcher(), {"TSLA": None, "GOOGL": None, "KO": None}, errors,
+                                       self.data, NOW)
+        self.assertEqual(errors, [])
+        got = dict((m["ticker"], (m["price"], m["prev_close"], round(m["pct"], 2))) for m in moves)
+        # trader-news keeps prices to two decimals: GOOGL's real previous close is 340.625
+        self.assertEqual(got, {"GOOGL": (345.09, 340.62, 1.31), "KO": (93.81, 93.86, -0.05),
+                               "TSLA": (365.78, 354.65, 3.14)})
+        lines = dict((l.split()[0], l) for l in news.render_moves(moves))
+        self.assertIn("MOVING", lines["TSLA"])
+        self.assertNotIn("MOVING", lines["KO"])
+        self.assertTrue(all("[Alpaca iex]" in l for l in lines.values()))
 
     def test_stale_bars_show_no_move(self):
         errors = []
