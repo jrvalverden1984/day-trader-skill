@@ -61,7 +61,9 @@ is a real yes for that order, builds the flatten ticket, and keeps the log in
 Alpaca's own server is github.com/alpacahq/alpaca-mcp-server (MIT). It runs on
 the user's computer inside Claude Desktop. It is not in Claude's connector
 directory. It trades on a **paper** account unless told otherwise. Checked
-against its source on 2026-10-20 (version 2.4.0).
+against its source on 2026-10-20 (version 2.4.0) and again on 2026-12-16 (version
+2.4.1, the same tool names and `place_stock_order` parameters; read from the
+Python source, not from the schema the server generates).
 
 1. The user makes an Alpaca account and creates **paper trading** API keys in
    the Alpaca dashboard. Paper keys are separate from live keys.
