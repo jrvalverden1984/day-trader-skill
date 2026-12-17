@@ -138,17 +138,25 @@ submits orders directly to the market. So with IBKR the final yes happens in
 IBKR as well. Set `"broker": "ibkr"` in `trader/config.json`. Set any of its
 tools that draft orders to Needs approval too.
 
-What is known and what is not (listing read on 2026-12-15, not tested with an
-account): the listing names ten tools, `get_account_balances`,
+What is known and what is not (listing read on 2026-12-15 and again on
+2026-12-16, unchanged; IBKR's own documentation page refused the fetch; not
+tested with an account): the listing, "Added May 2026", names ten tools, `get_account_balances`,
 `get_account_positions`, `get_account_summary`, `get_order_instructions`,
 `get_orders`, `get_portfolio_allocation`, `get_price_history`,
 `get_price_snapshot`, `get_trades`, `search_contracts`. The only one that is
 about orders is `get_order_instructions`; the listing does not say it is the
 drafting tool, and it says nothing about bracket orders, stop-loss,
-take-profit or paper accounts. There is no cancel tool. So:
+take-profit, paper accounts, or which countries it works in (Ecuador is not
+mentioned). There is no cancel tool. So:
 
 - Check the tool list in the connector once, and use whichever tool it
   actually offers for drafting. Never invent a tool name.
+- **Which account.** Alpaca's paper mode is fixed by the user's paper keys. For
+  IBKR nothing here can tell whether the connector is on a paper account or a
+  live one (the listing does not say), so the ticket says "PAPER in your
+  config", not "PAPER account", and asks the user to check in IBKR which
+  account the draft is for before approving. Never tell the user an IBKR draft
+  is paper unless they have confirmed it in IBKR.
 - A bracket is one draft only if the user has confirmed their connector takes
   one: `"ibkr": {"bracket": true}` in `trader/config.json`. Until then the
   ticket shows three drafts: the entry now, then the stop-loss and the
@@ -204,7 +212,7 @@ Steps 1 to 3 are the same. Then:
 Example ticket for IBKR (no bracket confirmed):
 
 ```
-ORDER 1 of 1, PAPER account, Interactive Brokers
+ORDER 1 of 1, PAPER in your config, Interactive Brokers
   BUY 8 TSLA, market, good for today
   stop-loss 358.32
   take-profit 370.04

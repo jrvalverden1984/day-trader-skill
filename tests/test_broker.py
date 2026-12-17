@@ -373,6 +373,19 @@ class TwoBrokers(unittest.TestCase):
         self.assertIn("stop of $358.32", t["drafts"][1]["text"])
         self.assertIn("limit of $370.04", t["drafts"][2]["text"])
 
+    def test_the_ibkr_ticket_does_not_claim_a_paper_account_it_cannot_know(self):
+        """Alpaca's paper mode comes from the paper keys; for IBKR only the config says paper."""
+        self.set_cfg(broker="ibkr")
+        self.run_risk()
+        code, text, _ = run(self.args("show", "--index", "1"))
+        self.assertIn("ORDER 1 of 1, PAPER in your config, Interactive Brokers", text)
+        self.assertNotIn("PAPER account", text)
+        self.assertIn("check in IBKR which account the draft is for", text)
+        self.set_cfg(broker="ibkr", paper=False)
+        self.run_risk()
+        code, text, _ = run(self.args("show", "--index", "1"))
+        self.assertIn("LIVE ACCOUNT, REAL MONEY", text)
+
     def test_without_a_confirmed_bracket_the_ticket_warns_the_exits_do_not_cancel_each_other(self):
         self.set_cfg(broker="ibkr")
         self.run_risk()

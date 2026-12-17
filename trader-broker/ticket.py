@@ -435,6 +435,10 @@ def render(order, idx, total, cfg, risk, state, today):
     ready, label, rv = status_of(order, risk, state, today, broker)
     paper = cfg.get("paper", True)
     acct = "PAPER account" if paper else "LIVE ACCOUNT, REAL MONEY"
+    if broker == "ibkr" and paper:
+        # Alpaca's paper mode is fixed by the user's paper keys; for IBKR nothing here knows which
+        # account the connector is tied to, so the config's word is not enough to say "paper".
+        acct = "PAPER in your config"
     lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, BROKER_NAMES[broker])]
     for part in plain_parts(order):
         lines.append("  " + part)
@@ -446,7 +450,9 @@ def render(order, idx, total, cfg, risk, state, today):
     if broker == "ibkr":
         drafts = ibkr_drafts(order, cfg)
         lines.append("  Claude drafts this with the Interactive Brokers connector. IBKR sends it to your IBKR")
-        lines.append("  account, and it only goes to the market after you approve it there. The instruction%s:"
+        lines.append("  account, and it only goes to the market after you approve it there. Before you approve,")
+        lines.append("  check in IBKR which account the draft is for: this tool cannot tell whether the connector")
+        lines.append("  is on your paper account or a live one. The instruction%s:"
                      % ("" if len(drafts) == 1 else "s, in order"))
         for d in drafts:
             lines.append("    %d. %s%s" % (d["step"], d["text"], "" if d["when"] == "now" else " (%s)" % d["when"]))
