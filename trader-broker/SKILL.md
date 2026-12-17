@@ -70,7 +70,9 @@ Python source, not from the schema the server generates).
 2. The user installs `uv` (it provides `uvx`), from docs.astral.sh/uv.
 3. In Claude Desktop: Settings > Developer > Edit Config. That opens
    `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/`,
-   Windows: `%APPDATA%\Claude\`). The user adds this block (also in
+   Windows: `%APPDATA%\Claude\`, but the Microsoft Store version keeps it under
+   `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\`, so use the
+   Edit Config button rather than a path). The user adds this block (also in
    `claude_desktop_config.example.json` here) and types their own keys into the file:
 
 ```json
